@@ -1,4 +1,5 @@
 from datetime import datetime
+import logging
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -6,14 +7,17 @@ from bson import ObjectId
 from bson.errors import InvalidId
 
 from app.core.security import get_current_user
+from app.core.config import get_settings
 from app.database.connection import get_db
 from app.schemas.chat import ChatFeedbackCreate, ChatMessageCreate, ChatResponse, ChatSessionCreate, ChatSessionOut
 from app.services.atee import apply_user_feedback
 from app.services.ai_demo import demo_chat_response
+from app.services.ai_gemini import GeminiAPIError, generate_gemini_response
 from app.services.context_builder import build_relevant_context
 from app.services.memory_service import list_memories
 
 router = APIRouter(prefix="/chat", tags=["chat"])
+logger = logging.getLogger(__name__)
 
 
 def _session_object_id(session_id: str) -> ObjectId:
@@ -79,11 +83,18 @@ async def send_message(session_id: str, payload: ChatMessageCreate, current_user
         latest_log = log
         break
     recent_conversation = []
+    conversation_history = []
     async for message in db.messages.find({"session_id": session_id, "user_id": current_user["user_id"]}).sort("created_at", -1):
         recent_conversation.append({"category": f"conversation_{message.get('role', 'message')}", "content": message.get("content", "")})
-        if len(recent_conversation) == 4:
+        if message.get("role") in {"user", "assistant"}:
+            conversation_history.append({
+                "role": message["role"],
+                "content": message.get("content", "")[:2000],
+            })
+        if len(conversation_history) == 8:
             break
     recent_conversation.reverse()
+    conversation_history.reverse()
     context_used = build_relevant_context(
         payload.content,
         user,
@@ -91,6 +102,16 @@ async def send_message(session_id: str, payload: ChatMessageCreate, current_user
         await list_memories(current_user["user_id"], "long_term"),
         [*await list_memories(current_user["user_id"], "session"), *recent_conversation],
     )
+    settings = get_settings()
+    if settings.demo_mode:
+        response = demo_chat_response(payload.content, context_used)
+    else:
+        try:
+            response = await generate_gemini_response(payload.content, context_used, conversation_history)
+        except GeminiAPIError as exc:
+            logger.warning("Gemini chat request failed: %s", exc)
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
     user_message = {
         "user_id": current_user["user_id"],
         "session_id": session_id,
@@ -100,7 +121,6 @@ async def send_message(session_id: str, payload: ChatMessageCreate, current_user
         "evidence": [],
     }
     await db.messages.insert_one(user_message)
-    response = demo_chat_response(payload.content, context_used)
     assistant_created_at = datetime.utcnow()
     assistant_message = {
         "user_id": current_user["user_id"],

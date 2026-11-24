@@ -4,6 +4,7 @@ import uuid
 import pytest
 from fastapi.testclient import TestClient
 
+from app.core.config import get_settings
 from app.main import app
 
 client = TestClient(app)
@@ -43,7 +44,8 @@ def test_health_log_and_wellness_summary():
     assert summary.json()["average_index"] >= 0
 
 
-def test_chat_demo_flow():
+def test_chat_demo_flow(monkeypatch):
+    monkeypatch.setattr(get_settings(), "demo_mode", True)
     payload = {"email": "chat@example.com", "password": "secret123", "full_name": "Chat User"}
     register = client.post("/api/auth/register", json=payload)
     token = register.json()["access_token"]
@@ -59,7 +61,8 @@ def test_chat_demo_flow():
     assert "recommendations" in body
 
 
-def test_full_digital_twin_onboarding_memory_and_feedback_flow():
+def test_full_digital_twin_onboarding_memory_and_feedback_flow(monkeypatch):
+    monkeypatch.setattr(get_settings(), "demo_mode", True)
     email = f"flow-{uuid.uuid4().hex}@example.com"
     register = client.post("/api/auth/register", json={
         "email": email,

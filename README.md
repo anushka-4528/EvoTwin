@@ -11,6 +11,9 @@ EvoTwin is an educational wellness app that helps people track daily well-being,
 - Review progress, try different daily values, and update your profile
 - Download or delete your saved information
 - Use built-in example suggestions without connecting another AI service
+- Optionally connect Google Gemini for live chat responses
+
+When Gemini is enabled, chat messages and relevant profile, journal, or memory context are sent to Google to generate a response. Use synthetic demo data only.
 
 ## Local development
 
@@ -18,6 +21,7 @@ EvoTwin is an educational wellness app that helps people track daily well-being,
    ```bash
    cp .env.example .env
    ```
+   For live Gemini chat, set `GEMINI_API_KEY` in `.env` and set `DEMO_MODE=false`. Keep the key private and never commit `.env`.
 2. Start MongoDB locally on port 27017.
 3. Install backend requirements:
    ```bash
