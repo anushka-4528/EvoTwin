@@ -18,6 +18,8 @@ from app.schemas.user import (
     UserOut,
     UserProfileUpdate,
 )
+from app.services.memory_service import PROFILE_MEMORY_FIELDS, sync_profile_memories
+from app.services.vector_service import vector_memory_service
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -104,24 +106,91 @@ async def update_me(payload: UserProfileUpdate, current_user: Dict[str, Any] = D
     update_data = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
     if not update_data:
         raise HTTPException(status_code=400, detail="No fields to update")
+    existing_user = await db.users.find_one({"_id": user_id})
+    if not existing_user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    def has_value(value: Any) -> bool:
+        return bool(value) if isinstance(value, (list, tuple, dict)) else value is not None and value != ""
+
+    health_fields = ("health_history", "health_conditions", "health_conditions_other")
+    measurement_fields = (
+        "blood_pressure_systolic", "blood_pressure_diastolic", "heart_rate", "blood_glucose",
+    )
+    women_health_fields = (
+        "menstrual_cycle", "women_health_conditions", "women_health_conditions_other",
+    )
+    effective_health_consent = update_data.get("health_consent", existing_user.get("health_consent"))
+    effective_measurement_consent = update_data.get(
+        "health_measurements_consent", existing_user.get("health_measurements_consent"),
+    )
+    effective_medications_status = update_data.get("medications_status", existing_user.get("medications_status"))
+    effective_women_consent = update_data.get("women_health_consent", existing_user.get("women_health_consent"))
+    effective_gender = update_data.get("gender", existing_user.get("gender"))
+    if effective_health_consent != "Yes" and any(has_value(update_data.get(field)) for field in health_fields):
+        raise HTTPException(status_code=400, detail="Health consent is required to update health information")
+    if effective_measurement_consent != "Yes" and any(has_value(update_data.get(field)) for field in measurement_fields):
+        raise HTTPException(status_code=400, detail="Measurement consent is required to update health measurements")
+    if effective_medications_status != "Yes" and has_value(update_data.get("medications_details")):
+        raise HTTPException(status_code=400, detail="Medication consent is required to update medication details")
+    if (
+        (effective_gender != "Female" or effective_women_consent != "Yes")
+        and any(has_value(update_data.get(field)) for field in women_health_fields)
+    ):
+        raise HTTPException(status_code=400, detail="Women's health consent is required to update this information")
+
+    if effective_health_consent == "No":
+        update_data.update({"health_history": None, "health_conditions": [], "health_conditions_other": None})
+    if effective_measurement_consent == "No":
+        update_data.update({
+            "blood_pressure_systolic": None,
+            "blood_pressure_diastolic": None,
+            "heart_rate": None,
+            "blood_glucose": None,
+        })
+    if effective_medications_status == "No":
+        update_data["medications_details"] = None
+    if effective_gender != "Female" or effective_women_consent == "No":
+        update_data.update({
+            "menstrual_cycle": None,
+            "women_health_conditions": [],
+            "women_health_conditions_other": None,
+        })
+
+    changed_fields = {
+        key for key, value in update_data.items()
+        if existing_user.get(key) != value
+    }
     result = await db.users.update_one({"_id": user_id}, {"$set": update_data})
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="User not found")
     user = await db.users.find_one({"_id": user_id})
+    changed_categories = {
+        category
+        for category, fields in PROFILE_MEMORY_FIELDS.items()
+        if changed_fields.intersection(fields)
+    }
     twin = await db.digital_twins.find_one({"user_id": current_user["user_id"]})
     if twin:
         profile = {**twin.get("profile", {}), **{key: value for key, value in update_data.items() if key != "goals"}}
         goals = update_data.get("goals", twin.get("goals", []))
+        version_before = twin.get("version", 1)
+        version_after = version_before + 1
+        now = datetime.utcnow()
         await db.digital_twins.update_one(
             {"_id": twin["_id"]},
-            {"$set": {"profile": profile, "goals": goals, "updated_at": datetime.utcnow(), "version": twin.get("version", 1) + 1}},
+            {"$set": {"profile": profile, "goals": goals, "updated_at": now, "version": version_after}},
         )
         await db.twin_history.insert_one({
             "user_id": current_user["user_id"],
             "event_type": "profile_updated",
             "summary": "Personal wellness profile updated.",
-            "created_at": datetime.utcnow(),
+            "changed_fields": sorted(changed_fields),
+            "version_before": version_before,
+            "version_after": version_after,
+            "created_at": now,
         })
+    await sync_profile_memories(db, current_user["user_id"], user, changed_categories)
     return UserOut(**{**user, "id": str(user["_id"])})
 
 
@@ -249,7 +318,7 @@ async def complete_onboarding(payload: OnboardingComplete, current_user: Dict[st
         memory_items.append({"category": "women_health", "content": payload.women_health_conditions_other})
     if payload.lifestyle_summary:
         memory_items.append({"category": "lifestyle", "content": payload.lifestyle_summary})
-    await db.memories.insert_many([
+    onboarding_docs = [
         {
             "user_id": user_id_text,
             **item,
@@ -263,7 +332,10 @@ async def complete_onboarding(payload: OnboardingComplete, current_user: Dict[st
             "expires_at": None,
         }
         for item in memory_items
-    ])
+    ]
+    insert_result = await db.memories.insert_many(onboarding_docs)
+    for inserted_id, document in zip(insert_result.inserted_ids, onboarding_docs):
+        vector_memory_service.upsert_memory({**document, "id": str(inserted_id), "_id": inserted_id})
     await db.twin_history.insert_one({
         "user_id": user_id_text,
         "event_type": "onboarding_completed",
@@ -288,6 +360,7 @@ async def change_password(payload: PasswordChange, current_user: Dict[str, Any] 
 @router.delete("/me")
 async def delete_me(current_user: Dict[str, Any] = Depends(get_current_user)):
     db = get_db()
+    vector_memory_service.delete_user_memories(current_user["user_id"])
     await db.users.delete_one({"_id": _user_object_id(current_user["user_id"])})
     await db.digital_twins.delete_many({"user_id": current_user["user_id"]})
     await db.memories.delete_many({"user_id": current_user["user_id"]})
@@ -295,6 +368,7 @@ async def delete_me(current_user: Dict[str, Any] = Depends(get_current_user)):
     await db.chat_sessions.delete_many({"user_id": current_user["user_id"]})
     await db.messages.delete_many({"user_id": current_user["user_id"]})
     await db.feedback.delete_many({"user_id": current_user["user_id"]})
+    await db.medical_reports.delete_many({"user_id": current_user["user_id"]})
     await db.recommendations.delete_many({"user_id": current_user["user_id"]})
     await db.twin_history.delete_many({"user_id": current_user["user_id"]})
     return {"status": "deleted"}

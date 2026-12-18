@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, status
 from bson import ObjectId
 from bson.errors import InvalidId
 
@@ -10,8 +10,12 @@ from app.database.connection import get_db
 from app.schemas.chat import ChatFeedbackCreate, ChatMessageCreate, ChatResponse, ChatSessionCreate, ChatSessionOut
 from app.services.atee import apply_user_feedback
 from app.services.ai_demo import demo_chat_response
-from app.services.context_builder import build_relevant_context
+from app.core.config import get_settings
+from app.services.context_builder import discover_context, rank_context, structure_context, validate_context
+from app.services.gemini_service import GeminiConfigurationError, GeminiUnavailableError, generate_gemini_response
 from app.services.memory_service import list_memories
+from app.services.rpe import build_rpe_prompt, get_rpe_system_instructions
+from app.services.vector_service import vector_memory_service
 
 router = APIRouter(prefix="/chat", tags=["chat"])
 
@@ -84,13 +88,26 @@ async def send_message(session_id: str, payload: ChatMessageCreate, current_user
         if len(recent_conversation) == 4:
             break
     recent_conversation.reverse()
-    context_used = build_relevant_context(
+    long_term_memories = await list_memories(current_user["user_id"], "long_term")
+    session_memories = await list_memories(current_user["user_id"], "session")
+    for memory in long_term_memories + session_memories:
+        vector_memory_service.upsert_memory(memory)
+    active_memory_ids = {str(memory["id"]) for memory in long_term_memories + session_memories}
+    semantic_memories = [
+        memory
+        for memory in vector_memory_service.semantic_search(current_user["user_id"], payload.content)
+        if str(memory.get("id") or memory.get("memory_id") or "") in active_memory_ids
+    ]
+    candidates = discover_context(
         payload.content,
         user,
         latest_log,
-        await list_memories(current_user["user_id"], "long_term"),
-        [*await list_memories(current_user["user_id"], "session"), *recent_conversation],
+        long_term_memories,
+        session_memories,
+        recent_conversation,
+        semantic_memories,
     )
+    context_used = structure_context(rank_context(validate_context(candidates, payload.content), payload.content))
     user_message = {
         "user_id": current_user["user_id"],
         "session_id": session_id,
@@ -100,7 +117,33 @@ async def send_message(session_id: str, payload: ChatMessageCreate, current_user
         "evidence": [],
     }
     await db.messages.insert_one(user_message)
-    response = demo_chat_response(payload.content, context_used)
+    try:
+        response = await generate_gemini_response(
+            get_rpe_system_instructions(),
+            build_rpe_prompt(payload.content, context_used),
+        )
+    except GeminiConfigurationError as exc:
+        if get_settings().demo_mode:
+            response = demo_chat_response(payload.content, context_used)
+            response["uncertainty"] = (
+                "Explicit demo fallback: Gemini is not configured, so this is EvoTwin's built-in example response."
+            )
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="AI service is not configured.",
+            ) from exc
+    except GeminiUnavailableError as exc:
+        if get_settings().demo_mode:
+            response = demo_chat_response(payload.content, context_used)
+            response["uncertainty"] = (
+                "Explicit demo fallback: Gemini is temporarily unavailable, so this is EvoTwin's built-in example response."
+            )
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="AI service is temporarily unavailable.",
+            ) from exc
     assistant_created_at = datetime.utcnow()
     assistant_message = {
         "user_id": current_user["user_id"],
@@ -147,7 +190,12 @@ async def submit_feedback(
         "correction": correction or None,
         "created_at": datetime.utcnow(),
     })
-    changes = await apply_user_feedback(db, current_user["user_id"], correction) if correction else []
+    evolution = await apply_user_feedback(db, current_user["user_id"], correction) if correction else {
+        "classification": "general_feedback",
+        "applied_changes": [],
+        "pending_change": None,
+        "memory_type": None,
+    }
     if not correction:
         await db.twin_history.insert_one({
             "user_id": current_user["user_id"],
@@ -157,6 +205,5 @@ async def submit_feedback(
         })
     return {
         "status": "recorded",
-        "applied_changes": changes,
-        "memory_type": "long_term" if changes else "session" if correction else None,
+            **evolution,
     }

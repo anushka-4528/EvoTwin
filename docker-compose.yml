@@ -23,7 +23,12 @@ services:
       - MONGO_URI=mongodb://mongo:27017
       - MONGO_DB_NAME=vitatwin
       - CHROMA_PERSIST_DIR=/tmp/chroma
-      - DEMO_MODE=true
+      - CHROMA_HOST=chroma
+      - CHROMA_PORT=8000
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.0-flash}
+      - GEMINI_TIMEOUT_SECONDS=${GEMINI_TIMEOUT_SECONDS:-30}
+      - DEMO_MODE=${DEMO_MODE:-false}
     ports:
       - "8002:8000"
     depends_on:

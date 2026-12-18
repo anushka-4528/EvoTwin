@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from app.core.security import get_current_user
 from app.database.connection import get_db
+from app.services.atee import resolve_evolution_change
 from app.services.memory_service import list_memories
 
 router = APIRouter(prefix="/twin", tags=["twin"])
@@ -43,3 +44,34 @@ async def twin_history(current_user: Dict[str, Any] = Depends(get_current_user))
         event["id"] = str(event.pop("_id"))
         events.append(event)
     return events
+
+
+@router.get("/evolution/pending")
+async def pending_evolution_changes(current_user: Dict[str, Any] = Depends(get_current_user)):
+    db = get_db()
+    changes = []
+    async for event in db.twin_history.find({
+        "user_id": current_user["user_id"],
+        "event_type": "evolution_proposed",
+        "status": "pending",
+    }).sort("created_at", -1):
+        changes.append({
+            "id": str(event["_id"]),
+            "category": event["category"],
+            "value": event["new_value"],
+        })
+    return changes
+
+
+@router.post("/evolution/{event_id}/confirm")
+async def confirm_evolution_change(event_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+    return await resolve_evolution_change(
+        get_db(), current_user["user_id"], event_id, confirmed=True,
+    )
+
+
+@router.post("/evolution/{event_id}/reject")
+async def reject_evolution_change(event_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+    return await resolve_evolution_change(
+        get_db(), current_user["user_id"], event_id, confirmed=False,
+    )

@@ -32,7 +32,7 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
   const headers = new Headers(options.headers)
   const token = localStorage.getItem(AUTH_TOKEN_KEY)
   if (token) headers.set('Authorization', `Bearer ${token}`)
-  if (options.body && !headers.has('Content-Type')) {
+  if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
   const response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers })
@@ -157,6 +157,9 @@ type TwinMemory = {
   category: string
   content: string
   memory_type: string
+  source?: string
+  source_reference?: string | null
+  confidence?: number
   created_at: string
 }
 type DashboardSummary = {
@@ -180,6 +183,15 @@ type DigitalTwin = {
   updated_at?: string
 }
 type TwinHistoryEvent = { id: string; event_type: string; summary: string; created_at: string }
+type PendingTwinChange = { id: string; category: string; value: string }
+type MedicalReport = {
+  id: string
+  filename: string
+  page_count: number
+  extracted_at: string
+  status: string
+  candidates: { category: string; excerpt: string; confirmed: boolean; rejected?: boolean; memory_id?: string }[]
+}
 
 function App() {
   const [accessToken, setAccessToken] = useState(() => localStorage.getItem(AUTH_TOKEN_KEY))
@@ -648,7 +660,7 @@ function memoryCategoryLabel(category: string) {
 function MemoryList({ memories }: { memories: TwinMemory[] }) {
   return (
     <div className="memory-list">
-      {memories.map((memory) => <article className="memory-entry" key={memory.id}><div><strong>{memoryCategoryLabel(memory.category)}</strong><p>{memory.content}</p></div><time>{new Date(memory.created_at).toLocaleDateString()}</time></article>)}
+      {memories.map((memory) => <article className="memory-entry" key={memory.id}><div><strong>{memoryCategoryLabel(memory.category)}</strong><p>{memory.content}</p><small>{(memory.source ?? 'user input').replaceAll('_', ' ')}</small></div><time>{new Date(memory.created_at).toLocaleDateString()}</time></article>)}
     </div>
   )
 }
@@ -664,6 +676,7 @@ function ChatPage() {
   const [feedbackRating, setFeedbackRating] = useState<'helpful' | 'not_helpful'>('helpful')
   const [correction, setCorrection] = useState('')
   const [feedbackMessage, setFeedbackMessage] = useState('')
+  const [pendingChange, setPendingChange] = useState<PendingTwinChange | null>(null)
   const [isSendingFeedback, setIsSendingFeedback] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
   const [isSending, setIsSending] = useState(false)
@@ -674,8 +687,10 @@ function ChatPage() {
     const loadSessions = async () => {
       try {
         const result = await apiRequest<ChatSession[]>('/chat/sessions')
+        const pending = await apiRequest<PendingTwinChange[]>('/twin/evolution/pending')
         if (!isMounted) return
         setSessions(result)
+        setPendingChange(pending[0] ?? null)
         if (result.length > 0) {
           setActiveSessionId(result[0].id)
           const conversation = await apiRequest<{ messages: ChatMessage[] }>(
@@ -703,6 +718,7 @@ function ChatPage() {
     setContextUsed([])
     setShowContext(false)
     setFeedbackMessage('')
+    setPendingChange(null)
     setError('')
   }
 
@@ -775,18 +791,39 @@ function ChatPage() {
     setIsSendingFeedback(true)
     setFeedbackMessage('')
     try {
-      const result = await apiRequest<{ applied_changes: { category: string; activity: string }[]; memory_type?: string | null }>(
+      const result = await apiRequest<{
+        applied_changes: { category: string; activity: string }[]
+        memory_type?: string | null
+        pending_change?: PendingTwinChange | null
+        clarification_required?: string | null
+      }>(
         `/chat/sessions/${activeSessionId}/feedback`,
         { method: 'POST', body: JSON.stringify({ rating: feedbackRating, correction: correction.trim() || null }) },
       )
+      setPendingChange(result.pending_change ?? null)
       setFeedbackMessage(result.applied_changes.length
         ? `Your preferences were updated: ${result.applied_changes.map((change) => change.category === 'avoided_activities' ? `${change.activity} marked as something to avoid` : `${change.activity} added to activities you like`).join('; ')}.`
-        : correction.trim() ? 'Your note was saved for today and may help with this conversation.' : 'Thanks, your feedback was recorded.')
+        : result.pending_change ? 'This persistent or sensitive change needs your confirmation before it is saved.'
+          : result.memory_type === 'session' ? 'Your temporary note was saved for today.'
+            : result.clarification_required ? result.clarification_required
+            : correction.trim() ? 'Thanks. No lasting profile change was made from that feedback.'
+              : 'Thanks, your feedback was recorded.')
       setCorrection('')
     } catch (feedbackError) {
       setFeedbackMessage(feedbackError instanceof Error ? feedbackError.message : 'Unable to record feedback.')
     } finally {
       setIsSendingFeedback(false)
+    }
+  }
+
+  const resolvePendingChange = async (action: 'confirm' | 'reject') => {
+    if (!pendingChange) return
+    try {
+      await apiRequest<{ status: string }>(`/twin/evolution/${pendingChange.id}/${action}`, { method: 'POST' })
+      setFeedbackMessage(action === 'confirm' ? 'Your confirmed profile change was saved.' : 'The proposed profile change was declined.')
+      setPendingChange(null)
+    } catch (resolveError) {
+      setFeedbackMessage(resolveError instanceof Error ? resolveError.message : 'Unable to update this proposed change.')
     }
   }
 
@@ -871,6 +908,13 @@ function ChatPage() {
               </div>
               <label>Correct or add information<textarea rows={2} value={correction} onChange={(event) => setCorrection(event.target.value)} placeholder="For example: I don’t like yoga; I prefer cycling." /></label>
               {feedbackMessage && <p className="feedback-message" role="status">{feedbackMessage}</p>}
+              {pendingChange && (
+                <div className="response-feedback-actions">
+                  <p>Proposed {pendingChange.category.replaceAll('_', ' ')} update: <strong>{pendingChange.value}</strong></p>
+                  <button type="button" className="primary-btn" onClick={() => void resolvePendingChange('confirm')}>Confirm change</button>
+                  <button type="button" className="ghost-btn" onClick={() => void resolvePendingChange('reject')}>Decline</button>
+                </div>
+              )}
               <button className="ghost-btn" type="submit" disabled={isSendingFeedback}>{isSendingFeedback ? 'Sending…' : 'Send feedback'}</button>
             </form>
           </>
@@ -1181,6 +1225,8 @@ function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
   })
   const [email, setEmail] = useState('')
   const [memories, setMemories] = useState<TwinMemory[]>([])
+  const [reports, setReports] = useState<MedicalReport[]>([])
+  const [reportFile, setReportFile] = useState<File | null>(null)
   const [memoryCategory, setMemoryCategory] = useState('routine')
   const [memoryContent, setMemoryContent] = useState('')
   const [currentPassword, setCurrentPassword] = useState('')
@@ -1196,7 +1242,8 @@ function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
     Promise.all([
       apiRequest<UserProfile>('/auth/me'),
       apiRequest<TwinMemory[]>('/memory'),
-    ]).then(([user, userMemories]) => {
+      apiRequest<MedicalReport[]>('/reports'),
+    ]).then(([user, userMemories, userReports]) => {
       if (!isMounted) return
       setEmail(user.email)
       setProfile({
@@ -1216,6 +1263,7 @@ function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
         lifestyle_summary: user.lifestyle_summary ?? '',
       })
       setMemories(userMemories)
+      setReports(userReports)
     }).catch((loadError: unknown) => {
       if (isMounted) {
         setFeedback(loadError instanceof Error ? loadError.message : 'Unable to load settings.')
@@ -1323,6 +1371,86 @@ function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
     }
   }
 
+  const handleUploadReport = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!reportFile) return
+    const form = event.currentTarget
+    const formData = new FormData()
+    formData.append('file', reportFile)
+    setFeedback('')
+    setFeedbackIsError(false)
+    try {
+      const report = await apiRequest<MedicalReport>('/reports', { method: 'POST', body: formData })
+      setReports((current) => [report, ...current])
+      setReportFile(null)
+      form.reset()
+      setFeedback('Report text extracted. Review each excerpt before saving any of it to your Digital Twin.')
+    } catch (uploadError) {
+      setFeedback(uploadError instanceof Error ? uploadError.message : 'Unable to process this report.')
+      setFeedbackIsError(true)
+    }
+  }
+
+  const confirmReportExcerpt = async (report: MedicalReport, candidateIndex: number) => {
+    try {
+      await apiRequest<{ status: string }>(`/reports/${report.id}/confirm`, {
+        method: 'POST',
+        body: JSON.stringify({ candidate_index: candidateIndex }),
+      })
+      setReports((current) => current.map((item) => item.id !== report.id ? item : {
+        ...item,
+        candidates: item.candidates.map((candidate, index) => index === candidateIndex
+          ? { ...candidate, confirmed: true }
+          : candidate),
+        status: item.candidates.every((candidate, index) => index === candidateIndex || candidate.confirmed || candidate.rejected)
+          ? 'reviewed'
+          : item.status,
+      }))
+      const refreshedMemories = await apiRequest<TwinMemory[]>('/memory')
+      setMemories(refreshedMemories)
+      setFeedback('Confirmed excerpt saved to Long-Term Memory with its report source.')
+      setFeedbackIsError(false)
+    } catch (confirmError) {
+      setFeedback(confirmError instanceof Error ? confirmError.message : 'Unable to confirm this excerpt.')
+      setFeedbackIsError(true)
+    }
+  }
+
+  const rejectReportExcerpt = async (report: MedicalReport, candidateIndex: number) => {
+    try {
+      await apiRequest<{ status: string }>(`/reports/${report.id}/reject`, {
+        method: 'POST',
+        body: JSON.stringify({ candidate_index: candidateIndex }),
+      })
+      setReports((current) => current.map((item) => item.id !== report.id ? item : {
+        ...item,
+        candidates: item.candidates.map((candidate, index) => index === candidateIndex
+          ? { ...candidate, rejected: true }
+          : candidate),
+        status: item.candidates.every((candidate, index) => index === candidateIndex || candidate.confirmed || candidate.rejected)
+          ? 'reviewed'
+          : item.status,
+      }))
+      setFeedback('Excerpt rejected and not saved to memory.')
+      setFeedbackIsError(false)
+    } catch (rejectError) {
+      setFeedback(rejectError instanceof Error ? rejectError.message : 'Unable to reject this excerpt.')
+      setFeedbackIsError(true)
+    }
+  }
+
+  const deleteReport = async (reportId: string) => {
+    try {
+      await apiRequest<{ status: string }>(`/reports/${reportId}`, { method: 'DELETE' })
+      setReports((current) => current.filter((report) => report.id !== reportId))
+      setFeedback('Extracted report review data deleted. Any confirmed memory remains manageable in Saved preferences.')
+      setFeedbackIsError(false)
+    } catch (deleteError) {
+      setFeedback(deleteError instanceof Error ? deleteError.message : 'Unable to delete report review data.')
+      setFeedbackIsError(true)
+    }
+  }
+
   const handleChangePassword = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     setFeedback('')
@@ -1411,7 +1539,7 @@ function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
             <div className="memory-list">
               {memories.map((memory) => (
                 <article className="memory-entry" key={memory.id}>
-                  <div><strong>{memoryCategoryLabel(memory.category)}</strong><p>{memory.content}</p></div>
+                  <div><strong>{memoryCategoryLabel(memory.category)}</strong><p>{memory.content}</p><small>{(memory.source ?? 'user input').replaceAll('_', ' ')}</small></div>
                   <button type="button" className="icon-btn" aria-label={`Archive memory: ${memory.content}`} title="Archive memory" onClick={() => void handleRemoveMemory(memory.id)}><Trash2 size={16} /></button>
                 </article>
               ))}
@@ -1439,6 +1567,34 @@ function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
           </Panel>
         </div>
       </div>
+      <Panel title="Optional medical report review">
+        <p className="text-copy">Upload a text-based PDF (maximum 5 MB and 30 pages). EvoTwin extracts excerpts for your review; it does not verify diagnoses. The original PDF is discarded, and no excerpt enters memory unless you confirm it.</p>
+        <form className="report-upload-form" onSubmit={(event) => void handleUploadReport(event)}>
+          <label>Choose a PDF<input type="file" accept="application/pdf,.pdf" onChange={(event) => setReportFile(event.target.files?.[0] ?? null)} /></label>
+          <button type="submit" className="ghost-btn" disabled={!reportFile}>Extract for review</button>
+        </form>
+        {reports.map((report) => (
+          <section className="report-review" key={report.id}>
+            <div className="report-review-heading">
+              <div><strong>{report.filename}</strong><small>{report.page_count} pages · extracted {new Date(report.extracted_at).toLocaleString()}</small></div>
+              <button type="button" className="ghost-btn danger" onClick={() => void deleteReport(report.id)}>Delete review</button>
+            </div>
+            {report.candidates.map((candidate, index) => (
+              <article className="report-excerpt" key={`${report.id}-${index}`}>
+                <div><strong>{candidate.category.replaceAll('_', ' ')}</strong><p>{candidate.excerpt}</p></div>
+                <div className="report-excerpt-actions">
+                  <button type="button" className="ghost-btn" disabled={candidate.confirmed || candidate.rejected} onClick={() => void confirmReportExcerpt(report, index)}>
+                    {candidate.confirmed ? 'Confirmed' : 'Confirm and save'}
+                  </button>
+                  <button type="button" className="ghost-btn" disabled={candidate.confirmed || candidate.rejected} onClick={() => void rejectReportExcerpt(report, index)}>
+                    {candidate.rejected ? 'Rejected' : 'Reject'}
+                  </button>
+                </div>
+              </article>
+            ))}
+          </section>
+        ))}
+      </Panel>
       {feedback && <p className={`feedback-message ${feedbackIsError ? 'feedback-error' : 'feedback-success'}`} role={feedbackIsError ? 'alert' : 'status'}>{feedback}</p>}
     </div>
   )

@@ -1,0 +1,28 @@
+{
+  "name": "EvoHealthTwin curated retrieval and evolution set",
+  "version": 1,
+  "description": "Small synthetic benchmark with explicitly labelled relevant memory IDs; it is not clinical data.",
+  "k": 3,
+  "memories": [
+    {"id": "m-activity-walk", "category": "preferred_activity", "content": "Walking is a preferred activity.", "memory_type": "long_term", "confidence": 0.9, "importance": 0.8, "active": true},
+    {"id": "m-activity-run", "category": "avoided_activity", "content": "Running is an activity to avoid.", "memory_type": "long_term", "confidence": 0.9, "importance": 0.7, "active": true},
+    {"id": "m-sleep", "category": "sleep_preference", "content": "A consistent bedtime supports the user's sleep routine.", "memory_type": "long_term", "confidence": 0.8, "importance": 0.7, "active": true},
+    {"id": "m-diet", "category": "dietary_preference", "content": "The user prefers dairy-free meals.", "memory_type": "long_term", "confidence": 0.9, "importance": 0.8, "active": true},
+    {"id": "m-stress", "category": "stress_preference", "content": "Quiet breathing breaks help the user manage stress.", "memory_type": "long_term", "confidence": 0.7, "importance": 0.6, "active": true},
+    {"id": "m-expired", "category": "sleep_observation", "content": "The user slept poorly last night.", "memory_type": "session", "confidence": 0.8, "importance": 0.5, "active": false}
+  ],
+  "queries": [
+    {"id": "q-activity", "query": "Suggest an activity that fits my preferences.", "relevant_memory_ids": ["m-activity-walk", "m-activity-run"]},
+    {"id": "q-sleep", "query": "How can I improve my sleep routine?", "relevant_memory_ids": ["m-sleep"]},
+    {"id": "q-meals", "query": "Suggest dairy-free meal ideas.", "relevant_memory_ids": ["m-diet"]},
+    {"id": "q-stress", "query": "What can I try to manage stress?", "relevant_memory_ids": ["m-stress"]}
+  ],
+  "evolution_cases": [
+    {"text": "I prefer walking over running.", "expected_class": "preference_correction", "expected_layer": "long_term"},
+    {"text": "I have a headache today.", "expected_class": "temporary_circumstance", "expected_layer": "session"},
+    {"text": "I switched to vegan.", "expected_class": "persistent_lifestyle_change", "expected_layer": "confirmation_required"},
+    {"text": "I am not allergic to peanuts anymore.", "expected_class": "sensitive_correction", "expected_layer": "confirmation_required"},
+    {"text": "I prefer running, but I avoid running.", "expected_class": "contradiction", "expected_layer": "clarification"},
+    {"text": "That recommendation was irrelevant.", "expected_class": "general_feedback", "expected_layer": "none"}
+  ]
+}

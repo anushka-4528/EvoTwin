@@ -7,7 +7,7 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
-from app.api import auth, chat, dashboard, health, memory, twin, predict, research
+from app.api import auth, chat, dashboard, health, memory, reports, twin, predict, research
 from app.core.config import get_settings
 
 limiter = Limiter(key_func=get_remote_address)
@@ -35,6 +35,7 @@ app.include_router(auth.router, prefix=settings.api_prefix)
 app.include_router(chat.router, prefix=settings.api_prefix)
 app.include_router(health.router, prefix=settings.api_prefix)
 app.include_router(memory.router, prefix=settings.api_prefix)
+app.include_router(reports.router, prefix=settings.api_prefix)
 app.include_router(twin.router, prefix=settings.api_prefix)
 app.include_router(dashboard.router, prefix=settings.api_prefix)
 app.include_router(predict.router, prefix=settings.api_prefix)

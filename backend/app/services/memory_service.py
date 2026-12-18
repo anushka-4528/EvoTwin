@@ -5,6 +5,28 @@ from bson import ObjectId
 from bson.errors import InvalidId
 
 from app.database.connection import get_db
+from app.services.vector_service import vector_memory_service
+
+
+PROFILE_MEMORY_FIELDS = {
+    "personal_information": ("full_name", "age", "gender"),
+    "goal": ("goals",),
+    "activity_level": ("activity_level",),
+    "preferred_activity": ("preferred_activities", "activity_preferences"),
+    "avoided_activity": ("avoided_activities",),
+    "exercise_preference": ("exercise_preferences",),
+    "dietary_preference": ("dietary_preferences", "diet_type"),
+    "sleep_preference": ("sleep_hours", "sleep_quality"),
+    "lifestyle": ("lifestyle_summary",),
+    "health_history": ("health_history",),
+    "health_condition": ("health_conditions", "health_conditions_other"),
+    "health_measurement": (
+        "blood_pressure_systolic", "blood_pressure_diastolic", "heart_rate", "blood_glucose",
+    ),
+    "allergy": ("allergies", "allergies_other"),
+    "medication": ("medications_details",),
+    "women_health": ("menstrual_cycle", "women_health_conditions", "women_health_conditions_other"),
+}
 
 
 async def get_twin_for_user(user_id: str) -> Dict[str, Any]:
@@ -24,10 +46,92 @@ async def get_twin_for_user(user_id: str) -> Dict[str, Any]:
     return twin
 
 
+async def sync_profile_memories(
+    db: Any,
+    user_id: str,
+    user: Dict[str, Any],
+    categories: set[str],
+) -> None:
+    if not categories:
+        return
+    category_fields = {
+        field: category
+        for category, fields in PROFILE_MEMORY_FIELDS.items()
+        if category in categories
+        for field in fields
+    }
+
+    def values_for(field: str, value: Any) -> list[str]:
+        if value is None or value == "" or value == []:
+            return []
+        if field in {"full_name", "age", "gender"}:
+            return [f"{field.replace('_', ' ').title()}: {value}"]
+        if field == "sleep_hours":
+            return [f"Typical sleep: {value} hours"]
+        if field == "blood_pressure_systolic":
+            return [f"Systolic blood pressure: {value}"]
+        if field == "blood_pressure_diastolic":
+            return [f"Diastolic blood pressure: {value}"]
+        if field == "heart_rate":
+            return [f"Heart rate: {value}"]
+        if field == "blood_glucose":
+            return [f"Blood glucose: {value}"]
+        if field == "sleep_quality":
+            return [f"Typical sleep quality: {value}"]
+        if field == "menstrual_cycle":
+            return [f"Menstrual cycle: {value}"]
+        if isinstance(value, (list, tuple)):
+            return [str(item) for item in value if item and item not in {"None", "Prefer not to say"}]
+        if value in {"None", "Prefer not to say"}:
+            return []
+        return [str(value)]
+
+    now = datetime.utcnow()
+    async for memory in db.memories.find({"user_id": user_id, "active": True}):
+        if memory.get("source") not in {"onboarding", "profile_update"}:
+            continue
+        if memory.get("category") not in categories:
+            continue
+        await db.memories.update_one(
+            {"_id": memory["_id"]},
+            {"$set": {
+                "active": False,
+                "updated_at": now,
+                "superseded_reason": "Profile information was edited by the user.",
+            }},
+        )
+        memory["active"] = False
+        vector_memory_service.upsert_memory(memory)
+
+    docs = []
+    for field, category in category_fields.items():
+        for value in values_for(field, user.get(field)):
+            docs.append({
+                "user_id": user_id,
+                "category": category,
+                "content": value,
+                "memory_type": "long_term",
+                "source": "profile_update",
+                "source_reference": "user_profile",
+                "confidence": 1.0,
+                "importance": 0.8,
+                "active": True,
+                "created_at": now,
+                "updated_at": now,
+                "expires_at": None,
+            })
+    if docs:
+        inserted = await db.memories.insert_many(docs)
+        for memory_id, document in zip(inserted.inserted_ids, docs):
+            vector_memory_service.upsert_memory({**document, "id": str(memory_id)})
+
+
 async def create_memory(user_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     db = get_db()
     now = datetime.utcnow()
     memory_type = payload.get("memory_type", "long_term")
+    if memory_type not in {"long_term", "session"}:
+        raise ValueError("memory_type must be 'long_term' or 'session'")
     expires_at = payload.get("expires_at")
     if memory_type == "session" and expires_at is None:
         expires_at = now + timedelta(hours=24)
@@ -44,20 +148,36 @@ async def create_memory(user_id: str, payload: Dict[str, Any]) -> Dict[str, Any]
         "updated_at": now,
         "expires_at": expires_at,
     }
+    if payload.get("source_reference"):
+        doc["source_reference"] = str(payload["source_reference"])
     result = await db.memories.insert_one(doc)
     stored = await db.memories.find_one({"_id": result.inserted_id})
     stored["id"] = str(stored["_id"])
+    vector_memory_service.upsert_memory(stored)
     twin = await db.digital_twins.find_one({"user_id": user_id})
+    version_before = int(twin.get("version", 1)) if twin else None
+    version_after = version_before
     if twin:
+        version_after = version_before + 1
         await db.digital_twins.update_one(
             {"_id": twin["_id"]},
-            {"$set": {"updated_at": doc["updated_at"], "version": twin.get("version", 1) + 1}},
+            {"$set": {"updated_at": doc["updated_at"], "version": version_after}},
         )
     await db.twin_history.insert_one({
         "user_id": user_id,
         "event_type": "memory_added",
-        "summary": "A note for today was saved." if memory_type == "session" else "A preference was saved for future suggestions.",
+        "memory_id": str(result.inserted_id),
+        "category": doc["category"],
+        "memory_type": memory_type,
+        "source": doc["source"],
+        "source_reference": doc.get("source_reference"),
+        "confidence": doc["confidence"],
         "created_at": doc["created_at"],
+        "confirmation_required": False,
+        "confirmation_received": True,
+        "version_before": version_before,
+        "version_after": version_after,
+        "summary": "A note for today was saved." if memory_type == "session" else "A preference was saved for future suggestions.",
     })
     return stored
 
@@ -89,6 +209,7 @@ async def delete_memory(user_id: str, memory_id: str) -> None:
     result = await db.memories.update_one({"_id": object_id, "user_id": user_id}, {"$set": {"active": False, "updated_at": now}})
     if result.matched_count:
         await _record_twin_change(db, user_id, "memory_archived", "A saved preference was removed.", now)
+        vector_memory_service.delete_memory(str(memory_id))
 
 
 async def clear_session_memories(user_id: str) -> int:
@@ -100,6 +221,7 @@ async def clear_session_memories(user_id: str) -> int:
     )
     if result.matched_count:
         await _record_twin_change(db, user_id, "session_memory_cleared", "Notes for today were cleared.", now)
+    vector_memory_service.deactivate_session_memories(user_id)
     return result.matched_count
 
 
