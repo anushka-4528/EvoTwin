@@ -6,8 +6,7 @@ from bson import ObjectId
 from bson.errors import InvalidId
 from fastapi import HTTPException
 
-from app.services.memory_service import create_memory
-from app.services.vector_service import vector_memory_service
+from app.services.memory_service import create_memory, sync_vector_index_entry
 
 
 AVOID_PATTERN = re.compile(
@@ -348,10 +347,15 @@ async def _upsert_activity_change(db: Any, user_id: str, user: dict[str, Any], c
             continue
         await db.memories.update_one(
             {"_id": old["_id"]},
-            {"$set": {"active": False, "updated_at": datetime.utcnow(), "superseded_reason": "User stated the opposite preference."}},
+            {"$set": {
+                "active": False,
+                "updated_at": datetime.utcnow(),
+                "superseded_reason": "User stated the opposite preference.",
+                "vector_sync_status": "pending_delete",
+            }},
         )
-        old["active"] = False
-        vector_memory_service.upsert_memory(old)
+        old.update({"active": False, "vector_sync_status": "pending_delete"})
+        await sync_vector_index_entry(db, old)
 
     memory_category = "preferred_activity" if field == "preferred_activities" else "avoided_activity"
     existing = await db.memories.find_one({
@@ -536,10 +540,15 @@ async def resolve_evolution_change(
                 continue
             await db.memories.update_one(
                 {"_id": memory["_id"]},
-                {"$set": {"active": False, "updated_at": now, "superseded_reason": "Confirmed activity preference correction."}},
+                {"$set": {
+                    "active": False,
+                    "updated_at": now,
+                    "superseded_reason": "Confirmed activity preference correction.",
+                    "vector_sync_status": "pending_delete",
+                }},
             )
-            memory["active"] = False
-            vector_memory_service.upsert_memory(memory)
+            memory.update({"active": False, "vector_sync_status": "pending_delete"})
+            await sync_vector_index_entry(db, memory)
         memory_content = proposed_value
         memory_category = category
     elif operation == "remove":
@@ -548,10 +557,15 @@ async def resolve_evolution_change(
                 continue
             await db.memories.update_one(
                 {"_id": memory["_id"]},
-                {"$set": {"active": False, "updated_at": now, "superseded_reason": "Confirmed user correction."}},
+                {"$set": {
+                    "active": False,
+                    "updated_at": now,
+                    "superseded_reason": "Confirmed user correction.",
+                    "vector_sync_status": "pending_delete",
+                }},
             )
-            memory["active"] = False
-            vector_memory_service.upsert_memory(memory)
+            memory.update({"active": False, "vector_sync_status": "pending_delete"})
+            await sync_vector_index_entry(db, memory)
         memory_content = f"User reports no longer having an allergy to {proposed_value}."
         memory_category = "allergy_correction"
     else:
@@ -566,6 +580,7 @@ async def resolve_evolution_change(
         "confidence": float(event.get("confidence", 0.8)),
         "importance": 0.8,
         "active": True,
+        "vector_sync_status": "pending_upsert",
         "created_at": now,
         "updated_at": now,
         "expires_at": None,
@@ -577,10 +592,13 @@ async def resolve_evolution_change(
         "active": True,
     })
     if existing_memory:
-        vector_memory_service.upsert_memory(existing_memory)
+        await sync_vector_index_entry(db, existing_memory)
     else:
         inserted_memory = await db.memories.insert_one(memory_doc)
-        vector_memory_service.upsert_memory({**memory_doc, "id": str(inserted_memory.inserted_id)})
+        await sync_vector_index_entry(
+            db,
+            {**memory_doc, "id": str(inserted_memory.inserted_id), "_id": inserted_memory.inserted_id},
+        )
 
     twin = await db.digital_twins.find_one({"user_id": user_id})
     version_before = int(twin.get("version", event.get("version_before", 1))) if twin else int(event.get("version_before", 1))

@@ -1,0 +1,148 @@
+{
+  "generated_at": "2026-12-22T16:14:48.320877+00:00",
+  "dataset": {
+    "name": "EvoHealthTwin curated retrieval and evolution set",
+    "version": 1,
+    "description": "Small synthetic benchmark with explicitly labelled relevant memory IDs; it is not clinical data.",
+    "query_count": 4,
+    "memory_count": 6,
+    "k": 3
+  },
+  "methodology": {
+    "basic_llm": "No Digital Twin memories are retrieved.",
+    "static_context_llm": "The same active memory list is supplied for every query without adaptive selection.",
+    "evotwin": "The repository ACCM discovery, validation, ranking and structuring functions are run on the same query set.",
+    "metric_denominator": "Precision@3 uses K as the denominator, including when fewer than K items are returned.",
+    "no_model_claim": "This local benchmark evaluates retrieval and classification only; it does not call Gemini or score generated answers."
+  },
+  "retrieval_comparison": {
+    "basic_llm": {
+      "precision_at_3": 0.0,
+      "recall_at_3": 0.0
+    },
+    "static_context_llm": {
+      "precision_at_3": 0.25,
+      "recall_at_3": 0.5
+    },
+    "evotwin_accm": {
+      "precision_at_3": 0.4167,
+      "recall_at_3": 1.0
+    }
+  },
+  "retrieval_details": [
+    {
+      "query_id": "q-activity",
+      "query": "Suggest an activity that fits my preferences.",
+      "relevant_memory_ids": [
+        "m-activity-walk",
+        "m-activity-run"
+      ],
+      "retrieved_memory_ids": [
+        "m-activity-walk",
+        "m-activity-run"
+      ]
+    },
+    {
+      "query_id": "q-sleep",
+      "query": "How can I improve my sleep routine?",
+      "relevant_memory_ids": [
+        "m-sleep"
+      ],
+      "retrieved_memory_ids": [
+        "m-sleep"
+      ]
+    },
+    {
+      "query_id": "q-meals",
+      "query": "Suggest dairy-free meal ideas.",
+      "relevant_memory_ids": [
+        "m-diet"
+      ],
+      "retrieved_memory_ids": [
+        "m-diet",
+        "m-stress"
+      ]
+    },
+    {
+      "query_id": "q-stress",
+      "query": "What can I try to manage stress?",
+      "relevant_memory_ids": [
+        "m-stress"
+      ],
+      "retrieved_memory_ids": [
+        "m-stress"
+      ]
+    }
+  ],
+  "atee_evaluation": {
+    "case_count": 6,
+    "classification_accuracy": 1.0,
+    "memory_layer_accuracy": 1.0,
+    "cases": [
+      {
+        "text": "I prefer walking over running.",
+        "expected_class": "preference_correction",
+        "actual_class": "preference_correction",
+        "expected_layer": "long_term",
+        "actual_layer": "long_term",
+        "class_correct": true,
+        "layer_correct": true
+      },
+      {
+        "text": "I have a headache today.",
+        "expected_class": "temporary_circumstance",
+        "actual_class": "temporary_circumstance",
+        "expected_layer": "session",
+        "actual_layer": "session",
+        "class_correct": true,
+        "layer_correct": true
+      },
+      {
+        "text": "I switched to vegan.",
+        "expected_class": "persistent_lifestyle_change",
+        "actual_class": "persistent_lifestyle_change",
+        "expected_layer": "confirmation_required",
+        "actual_layer": "confirmation_required",
+        "class_correct": true,
+        "layer_correct": true
+      },
+      {
+        "text": "I am not allergic to peanuts anymore.",
+        "expected_class": "sensitive_correction",
+        "actual_class": "sensitive_correction",
+        "expected_layer": "confirmation_required",
+        "actual_layer": "confirmation_required",
+        "class_correct": true,
+        "layer_correct": true
+      },
+      {
+        "text": "I prefer running, but I avoid running.",
+        "expected_class": "contradiction",
+        "actual_class": "contradiction",
+        "expected_layer": "clarification",
+        "actual_layer": "clarification",
+        "class_correct": true,
+        "layer_correct": true
+      },
+      {
+        "text": "That recommendation was irrelevant.",
+        "expected_class": "general_feedback",
+        "actual_class": "general_feedback",
+        "expected_layer": "none",
+        "actual_layer": "none",
+        "class_correct": true,
+        "layer_correct": true
+      }
+    ]
+  },
+  "not_measured": {
+    "live_gemini_response_quality": "Requires a live Gemini run and independent human ratings; not inferred from retrieval metrics.",
+    "response_latency": "Not measured; the benchmark does not make model or database network calls.",
+    "mongo_chroma_persistence": "Requires live MongoDB and ChromaDB services; not tested by this local fixture."
+  },
+  "limitations": [
+    "The dataset is small and curated; results do not establish clinical quality or generalization.",
+    "The basic and static baselines are retrieval-context configurations, not separately generated LLM responses.",
+    "EvoTwin metrics evaluate the current deterministic ACCM and ATEE classifiers, not user outcomes."
+  ]
+}

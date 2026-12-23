@@ -9,7 +9,7 @@ services:
       - mongo_data:/data/db
 
   chroma:
-    image: chromadb/chroma:latest
+    image: chromadb/chroma:0.5.23
     restart: always
     ports:
       - "8001:8000"
@@ -28,7 +28,7 @@ services:
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.0-flash}
       - GEMINI_TIMEOUT_SECONDS=${GEMINI_TIMEOUT_SECONDS:-30}
-      - DEMO_MODE=${DEMO_MODE:-false}
+      - DEMO_MODE=false
     ports:
       - "8002:8000"
     depends_on:

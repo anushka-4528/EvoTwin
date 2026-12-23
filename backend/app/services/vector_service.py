@@ -1,5 +1,6 @@
 import logging
 import os
+import threading
 from datetime import datetime
 from typing import Any, Iterable
 
@@ -10,8 +11,35 @@ logger = logging.getLogger(__name__)
 
 class VectorMemoryService:
     def __init__(self) -> None:
+        self._client = None
         self._collection = None
         self._embedding_function = None
+        self._client_lock = threading.Lock()
+        self._collection_lock = threading.Lock()
+        self._embedding_lock = threading.Lock()
+
+    def _get_client(self):
+        if self._client is not None:
+            return self._client
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return None
+
+        with self._client_lock:
+            if self._client is not None:
+                return self._client
+            import chromadb
+
+            settings = get_settings()
+            try:
+                if settings.chroma_host.lower() in {"embedded", "persistent"}:
+                    self._client = chromadb.PersistentClient(path=settings.chroma_persist_directory)
+                else:
+                    self._client = chromadb.HttpClient(host=settings.chroma_host, port=settings.chroma_port)
+                    self._client.heartbeat()
+                return self._client
+            except Exception as exc:
+                logger.warning("ChromaDB unavailable: %s", type(exc).__name__)
+                return None
 
     def _get_collection(self):
         if self._collection is not None:
@@ -19,38 +47,42 @@ class VectorMemoryService:
         if os.environ.get("PYTEST_CURRENT_TEST"):
             return None
 
-        import chromadb
+        with self._collection_lock:
+            if self._collection is not None:
+                return self._collection
+            client = self._get_client()
+            if client is None:
+                return None
+            try:
+                self._collection = client.get_or_create_collection(
+                    name="evotwin_memories",
+                    metadata={"hnsw:space": "cosine"},
+                )
+                return self._collection
+            except Exception as exc:
+                logger.warning("ChromaDB collection unavailable: %s", type(exc).__name__)
+                return None
 
-        settings = get_settings()
+    def _get_embedding_function(self):
+        if self._embedding_function is not None:
+            return self._embedding_function
+        if not self._embedding_lock.acquire(blocking=False):
+            return None
         try:
-            if settings.chroma_host.lower() in {"embedded", "persistent"}:
-                client = chromadb.PersistentClient(path=settings.chroma_persist_directory)
-            else:
-                client = chromadb.HttpClient(host=settings.chroma_host, port=settings.chroma_port)
-                client.heartbeat()
-
+            if self._embedding_function is not None:
+                return self._embedding_function
             try:
                 from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
-                self._embedding_function = SentenceTransformerEmbeddingFunction(model_name="all-MiniLM-L6-v2")
+
+                self._embedding_function = SentenceTransformerEmbeddingFunction(
+                    model_name="all-MiniLM-L6-v2",
+                )
+                return self._embedding_function
             except Exception as exc:
                 logger.warning("SentenceTransformer embeddings unavailable: %s", type(exc).__name__)
-                self._embedding_function = None
-
-            if self._embedding_function is not None:
-                self._collection = client.get_or_create_collection(
-                    name="evotwin_memories",
-                    embedding_function=self._embedding_function,
-                    metadata={"hnsw:space": "cosine"},
-                )
-            else:
-                self._collection = client.get_or_create_collection(
-                    name="evotwin_memories",
-                    metadata={"hnsw:space": "cosine"},
-                )
-            return self._collection
-        except Exception as exc:
-            logger.warning("ChromaDB unavailable: %s", type(exc).__name__)
-            return None
+                return None
+        finally:
+            self._embedding_lock.release()
 
     def upsert_memory(self, memory: dict[str, Any]) -> bool:
         collection = self._get_collection()
@@ -58,6 +90,9 @@ class VectorMemoryService:
         user_id = str(memory.get("user_id") or "")
         content = str(memory.get("content") or "").strip()
         if collection is None or not memory_id or not user_id or not content:
+            return False
+        embedding_function = self._get_embedding_function()
+        if embedding_function is None:
             return False
 
         expires_at = memory.get("expires_at")
@@ -76,7 +111,13 @@ class VectorMemoryService:
             "expires_at": expires_text,
         }
         try:
-            collection.upsert(ids=[memory_id], documents=[content], metadatas=[metadata])
+            embeddings = embedding_function([content])
+            collection.upsert(
+                ids=[memory_id],
+                documents=[content],
+                embeddings=embeddings,
+                metadatas=[metadata],
+            )
             return True
         except Exception as exc:
             logger.warning("Could not update vector memory %s", type(exc).__name__)
@@ -132,8 +173,11 @@ class VectorMemoryService:
         if collection is None or not query.strip():
             return []
         try:
+            embedding_function = self._get_embedding_function()
+            if embedding_function is None:
+                return []
             results = collection.query(
-                query_texts=[query],
+                query_embeddings=embedding_function([query]),
                 n_results=max(limit * 3, limit),
                 where={"user_id": user_id},
                 include=["documents", "metadatas", "distances"],

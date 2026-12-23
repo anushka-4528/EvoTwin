@@ -12,7 +12,7 @@ EvoTwin is an educational wellness app that helps people track daily well-being,
 - Upload text-based medical reports for excerpt review; save only excerpts you confirm
 - Review progress, try different daily values, and update your profile
 - Download or delete your saved information
-- Use built-in example suggestions without connecting another AI service
+- Generate live, contextual wellness suggestions with Gemini when configured
 
 ## Local development
 
@@ -20,7 +20,7 @@ EvoTwin is an educational wellness app that helps people track daily well-being,
    ```bash
    cp .env.example .env
    ```
-   Replace the `GEMINI_API_KEY` placeholder in `.env` with a key stored only on your machine. The example enables explicit demo mode; set `DEMO_MODE=false` to require Gemini rather than using demo responses. Do not commit `.env`.
+   Replace the `GEMINI_API_KEY` placeholder in `.env` with a key stored only on your machine. The chat service requires Gemini and does not substitute hardcoded demo responses. Do not commit `.env`.
 2. Start MongoDB locally on port 27017 and ChromaDB on port 8001, or use Docker Compose.
 3. Install backend requirements:
    ```bash
@@ -65,7 +65,7 @@ cd backend && python -m pytest -q -p no:asyncio
 
 ## Architecture
 
-- **Response Personalization Engine (RPE):** composes the user's question and selected context into the structured response contract used by Gemini. When demo mode is enabled, the application can return local example responses instead.
+- **Response Personalization Engine (RPE):** composes the user's question and selected profile, journal, memory, and conversation context into the structured response contract used by Gemini.
 - **Adaptive Context and Memory Management (ACCM):** filters irrelevant or expired context, ranks candidates, and structures the selected profile, journal, conversation, and memory facts. The normalized relevance score weights topic match (30%), semantic similarity (20%), importance (15%), confidence (15%), freshness (10%), and source reliability (10%).
 - **Hierarchical memory:** long-term profile preferences are separate from expiring session memories. MongoDB stores the source-of-truth records; ChromaDB supplies optional semantic retrieval. User-approved profile edits synchronize the relevant active memories.
 - **Adaptive Twin Evolution Engine (ATEE):** classifies feedback into profile corrections, temporary circumstances, sensitive or persistent proposals, contradictions, and general feedback. Sensitive or persistent proposals require confirmation before they change the profile.

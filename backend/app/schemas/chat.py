@@ -45,3 +45,4 @@ class ChatResponse(BaseModel):
     safety_notice: str
     follow_up_question: Optional[str] = None
     context_used: List[Dict[str, Any]] = []
+    memory_evolution: Optional[Dict[str, Any]] = None

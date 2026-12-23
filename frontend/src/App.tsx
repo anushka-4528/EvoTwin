@@ -67,6 +67,12 @@ type ChatAnswer = {
   safety_notice: string
   follow_up_question?: string | null
   context_used: { label: string; value: string; source: string }[]
+  memory_evolution?: {
+    applied_changes: { category: string; activity: string }[]
+    pending_change?: PendingTwinChange | null
+    memory_type?: string | null
+    clarification_required?: string | null
+  }
 }
 type HealthLog = {
   id: string
@@ -151,6 +157,10 @@ type ProfileForm = {
   sleep_hours: string
   health_history: string
   lifestyle_summary: string
+  health_consent: string
+  health_measurements_consent: string
+  medications_status: string
+  women_health_consent: string
 }
 type TwinMemory = {
   id: string
@@ -161,6 +171,7 @@ type TwinMemory = {
   source_reference?: string | null
   confidence?: number
   created_at: string
+  vector_sync_status?: string | null
 }
 type DashboardSummary = {
   user: { name: string; email: string }
@@ -200,13 +211,10 @@ function App() {
 
   useEffect(() => {
     if (!accessToken) {
-      setCurrentUser(null)
-      setIsCheckingSession(false)
       return
     }
 
     let isMounted = true
-    setIsCheckingSession(true)
     apiRequest<UserProfile>('/auth/me').then((user) => {
       if (isMounted) setCurrentUser(user)
     }).catch(() => {
@@ -748,9 +756,9 @@ function ChatPage() {
     if (!content || isSending) return
     setIsSending(true)
     setError('')
+    let sessionId = activeSessionId
 
     try {
-      let sessionId = activeSessionId
       if (!sessionId) {
         const session = await apiRequest<ChatSession>('/chat/sessions', {
           method: 'POST',
@@ -773,13 +781,27 @@ function ChatPage() {
       setMessages((current) => [...current, userMessage, result.message])
       setAnswer(result)
       setContextUsed(result.context_used)
+      const evolution = result.memory_evolution
+      if (evolution?.pending_change) setPendingChange(evolution.pending_change)
+      setFeedbackMessage(evolution?.clarification_required
+        ?? (evolution?.pending_change ? 'This persistent or sensitive change needs your confirmation before it is saved.'
+          : evolution?.applied_changes.length
+            ? `Saved from your message: ${evolution.applied_changes.map((change) => change.activity).join(', ')}.`
+            : ''))
       setShowContext(false)
-      setFeedbackMessage('')
       setDraft('')
       const updatedSessions = await apiRequest<ChatSession[]>('/chat/sessions')
       setSessions(updatedSessions)
     } catch (sendError) {
       setError(sendError instanceof Error ? sendError.message : 'Unable to send your message.')
+      if (sessionId) {
+        try {
+          const conversation = await apiRequest<{ messages: ChatMessage[] }>(`/chat/sessions/${sessionId}`)
+          setMessages(conversation.messages)
+        } catch {
+          // Keep the user-visible AI-service error as the primary message.
+        }
+      }
     } finally {
       setIsSending(false)
     }
@@ -942,6 +964,7 @@ function HealthPage() {
   const [isSaving, setIsSaving] = useState(false)
   const [feedback, setFeedback] = useState('')
   const [feedbackIsError, setFeedbackIsError] = useState(false)
+  const [today] = useState(() => new Date().toLocaleDateString('en-CA'))
 
   useEffect(() => {
     let isMounted = true
@@ -1009,7 +1032,7 @@ function HealthPage() {
     <div className="content-grid two-up">
       <Panel title="How are you doing today?">
         <form className="stacked-form compact-form data-form" onSubmit={(event) => void handleSaveLog(event)}>
-          <label>Date<input name="date" type="date" defaultValue={new Date().toLocaleDateString('en-CA')} /></label>
+          <label>Date<input name="date" type="date" defaultValue={today} /></label>
           <div className="form-field-grid">
             <label>Sleep (hours)<input name="sleep_hours" type="number" min="0" max="24" step="0.1" placeholder="7.5" /></label>
             <label>Steps<input name="steps" type="number" min="0" max="50000" step="1" placeholder="8000" /></label>
@@ -1222,6 +1245,10 @@ function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
     sleep_hours: '',
     health_history: '',
     lifestyle_summary: '',
+    health_consent: '',
+    health_measurements_consent: '',
+    medications_status: '',
+    women_health_consent: '',
   })
   const [email, setEmail] = useState('')
   const [memories, setMemories] = useState<TwinMemory[]>([])
@@ -1261,6 +1288,10 @@ function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
         sleep_hours: user.sleep_hours == null ? '' : String(user.sleep_hours),
         health_history: user.health_history ?? '',
         lifestyle_summary: user.lifestyle_summary ?? '',
+        health_consent: user.health_consent ?? '',
+        health_measurements_consent: user.health_measurements_consent ?? '',
+        medications_status: user.medications_status ?? '',
+        women_health_consent: user.women_health_consent ?? '',
       })
       setMemories(userMemories)
       setReports(userReports)
@@ -1300,6 +1331,10 @@ function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
       ...(profile.sleep_hours ? { sleep_hours: Number(profile.sleep_hours) } : {}),
       health_history: profile.health_history.trim() || undefined,
       lifestyle_summary: profile.lifestyle_summary.trim() || undefined,
+      ...(profile.health_consent ? { health_consent: profile.health_consent } : {}),
+      ...(profile.health_measurements_consent ? { health_measurements_consent: profile.health_measurements_consent } : {}),
+      ...(profile.medications_status ? { medications_status: profile.medications_status } : {}),
+      ...(profile.women_health_consent ? { women_health_consent: profile.women_health_consent } : {}),
     }
     try {
       const updated = await apiRequest<UserProfile>('/auth/me', {
@@ -1307,6 +1342,20 @@ function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
         body: JSON.stringify(payload),
       })
       setProfile((current) => ({ ...current, full_name: updated.full_name, age: updated.age == null ? '' : String(updated.age) }))
+      try {
+        const [updatedMemories, updatedReports] = await Promise.all([
+          apiRequest<TwinMemory[]>('/memory'),
+          apiRequest<MedicalReport[]>('/reports'),
+        ])
+        setMemories(updatedMemories)
+        setReports(updatedReports)
+      } catch (refreshError) {
+        setFeedback(refreshError instanceof Error
+          ? `Profile saved, but saved information could not be refreshed: ${refreshError.message}`
+          : 'Profile saved, but saved information could not be refreshed.')
+        setFeedbackIsError(true)
+        return
+      }
       setFeedback('Profile saved.')
     } catch (saveError) {
       setFeedback(saveError instanceof Error ? saveError.message : 'Unable to save profile.')
@@ -1350,7 +1399,9 @@ function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
       })
       setMemories((current) => [memory, ...current])
       setMemoryContent('')
-      setFeedback('Preference saved for future suggestions.')
+      setFeedback(memory.vector_sync_status === 'pending_upsert'
+        ? 'Preference saved. Semantic indexing is pending and will retry automatically.'
+        : 'Preference saved for future suggestions.')
       setFeedbackIsError(false)
     } catch (memoryError) {
       setFeedback(memoryError instanceof Error ? memoryError.message : 'Unable to save memory.')
@@ -1519,6 +1570,21 @@ function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
               <label>Preferred activities<input value={profile.preferred_activities} onChange={(event) => changeProfile('preferred_activities', event.target.value)} /></label>
               <label>Activities to avoid<input value={profile.avoided_activities} onChange={(event) => changeProfile('avoided_activities', event.target.value)} /></label>
             </div>
+            <div className="form-field-grid">
+              <label>Health history consent<select value={profile.health_consent} onChange={(event) => changeProfile('health_consent', event.target.value)}>
+                <option value="">Not set</option><option value="Yes">Allow health history</option><option value="No">Revoke and remove health history</option>
+              </select></label>
+              <label>Health measurements consent<select value={profile.health_measurements_consent} onChange={(event) => changeProfile('health_measurements_consent', event.target.value)}>
+                <option value="">Not set</option><option value="Yes">Allow measurements</option><option value="No">Revoke and remove measurements</option>
+              </select></label>
+              <label>Medication information<select value={profile.medications_status} onChange={(event) => changeProfile('medications_status', event.target.value)}>
+                <option value="">Not set</option><option value="Yes">Allow medication details</option><option value="No">Revoke and remove medication details</option>
+              </select></label>
+              <label>Women's health consent<select value={profile.women_health_consent} onChange={(event) => changeProfile('women_health_consent', event.target.value)}>
+                <option value="">Not set</option><option value="Yes">Allow women's health details</option><option value="No">Revoke and remove women's health details</option>
+              </select></label>
+            </div>
+            <p className="field-hint">Revoking consent removes matching saved memories and report review data from MongoDB and the semantic index. If cleanup is unavailable, the change is rejected so you can retry.</p>
             <label>Health history<textarea rows={3} value={profile.health_history} onChange={(event) => changeProfile('health_history', event.target.value)} /></label>
             <label>Lifestyle summary<textarea rows={3} value={profile.lifestyle_summary} onChange={(event) => changeProfile('lifestyle_summary', event.target.value)} /></label>
             <button type="submit" className="primary-btn" disabled={isSaving}><Save size={16} />{isSaving ? 'Saving…' : 'Save profile'}</button>
