@@ -43,31 +43,171 @@ def test_health_log_and_wellness_summary():
     assert summary.json()["average_index"] >= 0
 
 
-def test_chat_demo_flow(monkeypatch):
+def test_chat_ai_flow(monkeypatch):
     from app.core.config import get_settings
 
-    monkeypatch.setenv("DEMO_MODE", "true")
+    monkeypatch.setenv("DEMO_MODE", "false")
     get_settings.cache_clear()
     payload = {"email": "chat@example.com", "password": "secret123", "full_name": "Chat User"}
     register = client.post("/api/auth/register", json=payload)
     token = register.json()["access_token"]
 
-    session = client.post("/api/chat/sessions", json={"title": "Demo conversation"}, headers={"Authorization": f"Bearer {token}"})
+    session = client.post("/api/chat/sessions", json={"title": "AI conversation"}, headers={"Authorization": f"Bearer {token}"})
     assert session.status_code == 200
     session_id = session.json()["id"]
 
+    async def fake_generate(system_prompt, user_prompt):
+        assert "morning exercise" in user_prompt
+        return {
+            "response_text": "A later morning activity can fit your college schedule.",
+            "personalized_observations": ["You mentioned a college schedule."],
+            "recommendations": ["Try a short walk after class."],
+            "rationale": "The suggestion is matched to your schedule context.",
+            "evidence_sources": [],
+            "uncertainty": "Your exact schedule may vary.",
+            "safety_notice": "This is educational wellness guidance.",
+            "follow_up_question": None,
+        }
+
+    monkeypatch.setattr("app.api.chat.generate_gemini_response", fake_generate)
     resp = client.post(f"/api/chat/sessions/{session_id}/messages", json={"content": "I have morning exercise issues due to college."}, headers={"Authorization": f"Bearer {token}"})
     assert resp.status_code == 200
     body = resp.json()
-    assert "response_text" in body
-    assert "recommendations" in body
+    assert body["response_text"] == "A later morning activity can fit your college schedule."
+    assert "Walking" not in body["response_text"]
+
+    conversation = client.get(f"/api/chat/sessions/{session_id}", headers={"Authorization": f"Bearer {token}"})
+    assert conversation.status_code == 200
+    messages = conversation.json()["messages"]
+    assert [message["role"] for message in messages] == ["user", "assistant"]
+    assert messages[0]["content"] == "I have morning exercise issues due to college."
+    assert messages[1]["content"] == body["response_text"]
+
+
+def test_chat_ai_configuration_and_unavailable_errors(monkeypatch):
+    from app.core.config import get_settings
+    from app.services.gemini_service import GeminiConfigurationError, GeminiUnavailableError
+
+    monkeypatch.setenv("DEMO_MODE", "false")
+    get_settings.cache_clear()
+    payload = {"email": f"chat-errors-{uuid.uuid4().hex}@example.com", "password": "secret123", "full_name": "Chat Error User"}
+    register = client.post("/api/auth/register", json=payload)
+    token = register.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    session = client.post("/api/chat/sessions", headers=headers, json={"title": "AI error test"})
+    session_id = session.json()["id"]
+
+    async def missing_configuration(system_prompt, user_prompt):
+        raise GeminiConfigurationError("missing key")
+
+    monkeypatch.setattr("app.api.chat.generate_gemini_response", missing_configuration)
+    response = client.post(
+        f"/api/chat/sessions/{session_id}/messages",
+        headers=headers,
+        json={"content": "I want to lose weight"},
+    )
+    assert response.status_code == 503
+    assert "GEMINI_API_KEY" in response.json()["detail"]
+
+    conversation = client.get(f"/api/chat/sessions/{session_id}", headers=headers)
+    assert conversation.status_code == 200
+    assert [message["role"] for message in conversation.json()["messages"]] == ["user"]
+
+    async def unavailable(system_prompt, user_prompt):
+        raise GeminiUnavailableError("temporarily unavailable")
+
+    monkeypatch.setattr("app.api.chat.generate_gemini_response", unavailable)
+    response = client.post(
+        f"/api/chat/sessions/{session_id}/messages",
+        headers=headers,
+        json={"content": "Help me plan a routine"},
+    )
+    assert response.status_code == 502
+    assert "temporarily unavailable" in response.json()["detail"]
+
+
+def test_chat_runs_atee_on_explicit_user_message(monkeypatch):
+    email = f"chat-atee-{uuid.uuid4().hex}@example.com"
+    register = client.post("/api/auth/register", json={
+        "email": email,
+        "password": "secret123",
+        "full_name": "Chat ATEE User",
+    })
+    assert register.status_code == 200, register.text
+    headers = {"Authorization": f"Bearer {register.json()['access_token']}"}
+    session = client.post("/api/chat/sessions", headers=headers, json={"title": "Preference update"})
+    assert session.status_code == 200, session.text
+
+    async def fake_generate(system_prompt, user_prompt):
+        return {
+            "response_text": "I’ll take your activity preference into account.",
+            "personalized_observations": [],
+            "recommendations": [],
+            "rationale": "The response follows the user’s message.",
+            "evidence_sources": [],
+            "uncertainty": "Your preferences may change.",
+            "safety_notice": "Educational wellness guidance, not medical advice.",
+            "follow_up_question": None,
+        }
+
+    monkeypatch.setattr("app.api.chat.generate_gemini_response", fake_generate)
+    response = client.post(
+        f"/api/chat/sessions/{session.json()['id']}/messages",
+        headers=headers,
+        json={"content": "I prefer cycling."},
+    )
+    assert response.status_code == 200, response.text
+    evolution = response.json()["memory_evolution"]
+    assert evolution["classification"] == "preference_correction"
+    assert evolution["applied_changes"] == [{"category": "preferred_activities", "activity": "Cycling"}]
+
+    profile = client.get("/api/auth/me", headers=headers).json()
+    assert profile["preferred_activities"] == ["Cycling"]
+    memories = client.get("/api/memory", headers=headers).json()
+    assert any(item["content"] == "Cycling" for item in memories)
 
 
 def test_full_digital_twin_onboarding_memory_and_feedback_flow(monkeypatch):
     from app.core.config import get_settings
 
-    monkeypatch.setenv("DEMO_MODE", "true")
+    monkeypatch.setenv("DEMO_MODE", "false")
+    monkeypatch.setattr("app.services.memory_service.vector_memory_service.delete_memory", lambda _: True)
     get_settings.cache_clear()
+    async def fake_generate(system_prompt, user_prompt):
+        if "What exercise should I do today?" in user_prompt:
+            return {
+                "response_text": "Walking is a comfortable option for your profile.",
+                "personalized_observations": ["Walking is one of your preferred activities."],
+                "recommendations": ["Start with a short walking session."],
+                "rationale": "This uses your preferred activity and avoids your avoided activity.",
+                "evidence_sources": [],
+                "uncertainty": "Adjust duration to your comfort.",
+                "safety_notice": "Educational wellness guidance, not medical advice.",
+                "follow_up_question": None,
+            }
+        if "What meals fit my diet?" in user_prompt:
+            return {
+                "response_text": "You can choose vegetarian meals that fit your preferences.",
+                "personalized_observations": ["Your profile lists vegetarian dietary preferences."],
+                "recommendations": ["Try a balanced vegetarian bowl."],
+                "rationale": "The suggestion reflects your dietary profile.",
+                "evidence_sources": [],
+                "uncertainty": "Individual nutritional needs vary.",
+                "safety_notice": "Educational wellness guidance, not medical advice.",
+                "follow_up_question": None,
+            }
+        return {
+            "response_text": "A personalized suggestion based on your actual wellness profile.",
+            "personalized_observations": [],
+            "recommendations": [],
+            "rationale": "The response uses supplied context.",
+            "evidence_sources": [],
+            "uncertainty": "Individual needs vary.",
+            "safety_notice": "Educational wellness guidance, not medical advice.",
+            "follow_up_question": None,
+        }
+
+    monkeypatch.setattr("app.api.chat.generate_gemini_response", fake_generate)
     email = f"flow-{uuid.uuid4().hex}@example.com"
     register = client.post("/api/auth/register", json={
         "email": email,
@@ -104,6 +244,7 @@ def test_full_digital_twin_onboarding_memory_and_feedback_flow(monkeypatch):
         "preferred_activities": ["Walking"],
         "avoided_activities": ["Running"],
         "health_consent": "Yes",
+        "health_history": "Sensitive history",
         "health_conditions": ["Asthma"],
         "health_measurements_consent": "Yes",
         "blood_pressure_systolic": 118,
@@ -315,7 +456,8 @@ def test_full_digital_twin_onboarding_memory_and_feedback_flow(monkeypatch):
     assert not {"health_condition", "health_measurement", "women_health"} & active_categories
 
 
-def test_profile_edits_sync_memories_and_revoke_sensitive_information():
+def test_profile_edits_sync_memories_and_revoke_sensitive_information(monkeypatch):
+    monkeypatch.setattr("app.services.memory_service.vector_memory_service.delete_memory", lambda _: True)
     email = f"profile-sync-{uuid.uuid4().hex}@example.com"
     register = client.post("/api/auth/register", json={
         "email": email,
@@ -365,6 +507,40 @@ def test_profile_edits_sync_memories_and_revoke_sensitive_information():
 
     denied = client.put("/api/auth/me", headers=headers, json={"health_history": "Not consented"})
     assert denied.status_code == 400
+
+
+def test_consent_revocation_fails_closed_when_vector_cleanup_fails(monkeypatch):
+    monkeypatch.setattr("app.services.memory_service.vector_memory_service.delete_memory", lambda _: False)
+    email = f"consent-failure-{uuid.uuid4().hex}@example.com"
+    register = client.post("/api/auth/register", json={
+        "email": email,
+        "password": "initial-secret",
+        "full_name": "Consent Test User",
+    })
+    assert register.status_code == 200, register.text
+    headers = {"Authorization": f"Bearer {register.json()['access_token']}"}
+
+    onboarding = client.post("/api/auth/onboarding", headers=headers, json={
+        "full_name": "Consent Test User",
+        "age": 31,
+        "gender": "Prefer not to say",
+        "goals": ["Build stamina"],
+        "activity_level": "moderate",
+        "dietary_preferences": [],
+        "sleep_hours": 7,
+        "exercise_preferences": [],
+        "preferred_activities": [],
+        "avoided_activities": [],
+        "health_consent": "Yes",
+        "health_history": "Sensitive history",
+    })
+    assert onboarding.status_code == 200, onboarding.text
+
+    revoked = client.put("/api/auth/me", headers=headers, json={"health_consent": "No"})
+    assert revoked.status_code == 503
+    current = client.get("/api/auth/me", headers=headers).json()
+    assert current["health_consent"] == "Yes"
+    assert current["health_history"] == "Sensitive history"
 
 
 def test_research_evaluation_endpoint_reports_only_existing_run(monkeypatch, tmp_path):

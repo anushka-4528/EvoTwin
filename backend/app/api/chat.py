@@ -9,11 +9,9 @@ from app.core.security import get_current_user
 from app.database.connection import get_db
 from app.schemas.chat import ChatFeedbackCreate, ChatMessageCreate, ChatResponse, ChatSessionCreate, ChatSessionOut
 from app.services.atee import apply_user_feedback
-from app.services.ai_demo import demo_chat_response
-from app.core.config import get_settings
 from app.services.context_builder import discover_context, rank_context, structure_context, validate_context
 from app.services.gemini_service import GeminiConfigurationError, GeminiUnavailableError, generate_gemini_response
-from app.services.memory_service import list_memories
+from app.services.memory_service import list_memories, run_vector_operation
 from app.services.rpe import build_rpe_prompt, get_rpe_system_instructions
 from app.services.vector_service import vector_memory_service
 
@@ -90,12 +88,15 @@ async def send_message(session_id: str, payload: ChatMessageCreate, current_user
     recent_conversation.reverse()
     long_term_memories = await list_memories(current_user["user_id"], "long_term")
     session_memories = await list_memories(current_user["user_id"], "session")
-    for memory in long_term_memories + session_memories:
-        vector_memory_service.upsert_memory(memory)
     active_memory_ids = {str(memory["id"]) for memory in long_term_memories + session_memories}
+    semantic_results = await run_vector_operation(
+        vector_memory_service.semantic_search,
+        current_user["user_id"],
+        payload.content,
+    ) or []
     semantic_memories = [
         memory
-        for memory in vector_memory_service.semantic_search(current_user["user_id"], payload.content)
+        for memory in semantic_results
         if str(memory.get("id") or memory.get("memory_id") or "") in active_memory_ids
     ]
     candidates = discover_context(
@@ -123,27 +124,16 @@ async def send_message(session_id: str, payload: ChatMessageCreate, current_user
             build_rpe_prompt(payload.content, context_used),
         )
     except GeminiConfigurationError as exc:
-        if get_settings().demo_mode:
-            response = demo_chat_response(payload.content, context_used)
-            response["uncertainty"] = (
-                "Explicit demo fallback: Gemini is not configured, so this is EvoTwin's built-in example response."
-            )
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="AI service is not configured.",
-            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI service is not configured. Add a valid GEMINI_API_KEY and restart the backend.",
+        ) from exc
     except GeminiUnavailableError as exc:
-        if get_settings().demo_mode:
-            response = demo_chat_response(payload.content, context_used)
-            response["uncertainty"] = (
-                "Explicit demo fallback: Gemini is temporarily unavailable, so this is EvoTwin's built-in example response."
-            )
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="AI service is temporarily unavailable.",
-            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI service is temporarily unavailable. Please try again.",
+        ) from exc
+    memory_evolution = await apply_user_feedback(db, current_user["user_id"], payload.content)
     assistant_created_at = datetime.utcnow()
     assistant_message = {
         "user_id": current_user["user_id"],
@@ -167,6 +157,7 @@ async def send_message(session_id: str, payload: ChatMessageCreate, current_user
         "safety_notice": response["safety_notice"],
         "follow_up_question": response.get("follow_up_question"),
         "context_used": context_used,
+        "memory_evolution": memory_evolution,
     })
 
 

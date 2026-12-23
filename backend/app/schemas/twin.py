@@ -28,6 +28,7 @@ class MemoryOut(BaseModel):
     updated_at: datetime
     expires_at: Optional[datetime] = None
     active: bool = True
+    vector_sync_status: Optional[str] = None
 
 
 class TwinOut(BaseModel):

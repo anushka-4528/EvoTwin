@@ -25,7 +25,6 @@ class Settings(BaseSettings):
     chroma_port: int = Field(default_factory=lambda: int(os.getenv("CHROMA_PORT", "8000")))
     allowed_origins: str = Field(default_factory=lambda: os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"))
     log_level: str = Field(default_factory=lambda: os.getenv("LOG_LEVEL", "INFO"))
-    demo_mode: bool = Field(default_factory=lambda: os.getenv("DEMO_MODE", "false").lower() == "true")
 
     @property
     def allowed_origins_list(self) -> List[str]:

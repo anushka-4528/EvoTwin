@@ -5,7 +5,7 @@ from typing import Any, Dict, Iterable, Optional
 TOPIC_TERMS = {
     "activity": ("exercise", "workout", "movement", "activity", "training", "run", "walk", "sport", "cycling", "fitness"),
     "sleep": ("sleep", "rest", "tired", "fatigue", "recovery"),
-    "nutrition": ("food", "diet", "eat", "meal", "nutrition", "hydration", "water"),
+    "nutrition": ("food", "diet", "eat", "meal", "nutrition", "hydration", "water", "weight", "lose", "gain"),
     "stress": ("stress", "mood", "anxious", "overwhelmed", "mental", "feel"),
     "health": ("symptom", "pain", "health", "condition", "injury", "wellness"),
 }
@@ -58,15 +58,24 @@ def discover_context(
             })
 
     profile_fields = (
+        ("Full name", "full_name", "health"),
+        ("Age", "age", "health"),
+        ("Gender", "gender", "health"),
+        ("Occupation", "occupation", "health"),
         ("Current goals", "goals", "goal"),
         ("Activity level", "activity_level", "activity"),
         ("Preferred activities", "preferred_activities", "activity"),
         ("Activities to avoid", "avoided_activities", "activity"),
         ("Exercise preferences", "exercise_preferences", "activity"),
         ("Dietary preferences", "dietary_preferences", "nutrition"),
+        ("Diet type", "diet_type", "nutrition"),
         ("Typical sleep", "sleep_hours", "sleep"),
+        ("Sleep quality", "sleep_quality", "sleep"),
         ("Lifestyle", "lifestyle_summary", "stress"),
         ("Health history", "health_history", "health"),
+        ("Health conditions", "health_conditions", "health"),
+        ("Allergies", "allergies", "health"),
+        ("Medication details", "medications_details", "health"),
     )
     for label, field, topic in profile_fields:
         value = user.get(field)
