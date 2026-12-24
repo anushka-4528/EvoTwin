@@ -43,3 +43,17 @@ async def twin_history(current_user: Dict[str, Any] = Depends(get_current_user))
         event["id"] = str(event.pop("_id"))
         events.append(event)
     return events
+
+
+@router.get("/evolution")
+async def twin_evolution(limit: int = 50, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """Audit trail of how the ATEE changed the twin (memory_updates), newest first."""
+    db = get_db()
+    updates = []
+    async for update in db.memory_updates.find({"user_id": current_user["user_id"]}).sort("created_at", -1):
+        update["id"] = str(update.pop("_id"))
+        updates.append(update)
+        if len(updates) >= max(1, min(limit, 500)):
+            break
+    twin = await db.digital_twins.find_one({"user_id": current_user["user_id"]}) or {}
+    return {"version": twin.get("version", 1), "updated_at": twin.get("updated_at"), "updates": updates}

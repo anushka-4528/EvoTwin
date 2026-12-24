@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     gemini_model: str = Field(default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-2.5-flash"))
     allowed_origins: str = Field(default_factory=lambda: os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"))
     log_level: str = Field(default_factory=lambda: os.getenv("LOG_LEVEL", "INFO"))
+    # "lexical" (default, no downloads) or "chroma" (embedding similarity in ChromaDB)
+    semantic_backend: str = Field(default_factory=lambda: os.getenv("SEMANTIC_BACKEND", "lexical"))
     demo_mode: bool = Field(default_factory=lambda: os.getenv("DEMO_MODE", "true").lower() == "true")
 
     @property

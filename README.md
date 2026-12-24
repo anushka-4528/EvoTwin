@@ -58,10 +58,42 @@ cd backend && python -m app.scripts.seed_demo
 cd backend && python -m app.scripts.train_model
 ```
 
+## How a question is answered (EvoHealthTwin pipeline)
+
+EvoHealthTwin extends the RHealthTwin framework (Responsible Prompt Engine, RPE) with an evolving digital twin:
+
+1. **Hierarchical Digital Twin.** Long-Term Memory (the structured profile plus saved memories) and Session Memory (notes for today, the recent journal and the current conversation).
+2. **ACCM** ([accm.py](backend/app/services/accm.py)). Builds the context for each question in four stages:
+   - **Discovery** gathers every candidate detail from the twin.
+   - **Validation** drops empty, stale, low-confidence, consent-restricted, duplicate and contradicted details.
+   - **Ranking** scores each detail by relevance, importance, confidence and recency, then applies a relevance gate, a score threshold and a top-k limit.
+   - **Structuring** groups the selected details into sections (medical, preferences, lifestyle, and so on).
+   - Every exclusion is recorded with a reason.
+3. **RPE** ([rpe.py](backend/app/services/rpe.py)). Fills RHealthTwin's slots (UQ, CP, J, ROLE, TONE, FILT, FE) and composes the system instruction and user prompt.
+   - CP is the ACCM context profile.
+   - FILT adds constraints taken from the twin: avoided activities, allergens, diet and reported conditions. It also escalates red flags.
+   - TONE follows communication preferences learned from feedback.
+   - Justification is grounded only in [knowledge_base.py](backend/app/services/knowledge_base.py).
+4. **LLM.** Gemini when `DEMO_MODE=false`, otherwise a template responder that applies the same slots.
+5. **ATEE** ([atee.py](backend/app/services/atee.py)). Turns feedback into twin updates:
+   - Semantic analysis.
+   - Classification into Long-Term or Session Memory.
+   - Importance scoring.
+   - Memory update: add, reinforce, replace or archive, with conflict resolution.
+   - Rating-based reinforcement of the details the answer used.
+   - A twin version bump with an audit trail in `memory_updates`.
+
+Traceability endpoints:
+
+- `GET /api/chat/messages/{id}/trace` returns the context selection and the exact prompt for an answer.
+- `GET /api/twin/evolution` returns the history of twin updates.
+
+Relevance scoring is lexical and topic-based by default. Set `SEMANTIC_BACKEND=chroma` to use ChromaDB embedding similarity instead. If ChromaDB is unavailable, it falls back to lexical scoring.
+
 ## Run tests
 
 ```bash
-cd backend && pytest -q
+cd backend && pytest -q tests
 ```
 
 ## Research evaluation
@@ -69,6 +101,10 @@ cd backend && pytest -q
 ```bash
 cd backend && python -m app.scripts.run_evaluation
 ```
+
+This compares context construction on labelled synthetic scenarios across three setups: RHealthTwin-style query-only context, a naive full-profile dump, and the ACCM. It reports precision, recall, irrelevant-inclusion rate, safety recall, leakage of stale or contradicted data, constraint coverage and context size. The results are deterministic.
+
+Response-quality metrics from the base paper (FS, CAS, ICS, WRR) require an LLM run and an LLM judge. They are not computed here.
 
 ## URLs
 

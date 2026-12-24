@@ -1526,6 +1526,25 @@
   font-size: 0.72rem;
 }
 
+.used-context-reason {
+  grid-column: 1 / -1;
+  color: #64748b;
+  font-size: 0.74rem;
+  font-style: normal;
+}
+
+.answer-trace {
+  display: grid;
+  gap: 12px;
+}
+
+.answer-trace details summary {
+  cursor: pointer;
+  color: #334155;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
 .response-feedback {
   display: grid;
   gap: 11px;

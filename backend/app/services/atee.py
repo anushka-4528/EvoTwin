@@ -1,32 +1,330 @@
+"""Adaptive Twin Evolution Engine (ATEE).
+
+RHealthTwin (Algorithm 3) turns feedback into an intent and rewrites the slot
+templates of the prompt engine. EvoHealthTwin instead evolves the user's
+digital twin, so the change persists across sessions and every later prompt
+benefits from it. The feedback loop has six steps (Fig. 3, section 8):
+
+8.1 User feedback      rating (helpful / not helpful) plus optional free text
+8.2 Semantic analysis  split the text into clauses and extract intents and entities
+8.3 Memory classification  long-term (persistent) vs session (temporary)
+8.4 Importance scoring     how much the new fact should weigh in ranking
+8.5 Memory update      add / reinforce / replace / archive, resolving conflicts
+8.6 Twin evolution     reinforce or weaken the context used in the rated answer,
+                       bump the twin version and log every change
+"""
+
+from __future__ import annotations
+
 import re
-from datetime import datetime
-from typing import Any, Dict
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
+from typing import Any, Optional
 
 from bson import ObjectId
 from bson.errors import InvalidId
 from fastapi import HTTPException
 
-from app.services.memory_service import create_memory
+from app.services.semantic import detect_topics
+
+TEMPORAL_CUES = re.compile(r"\b(today|tonight|right now|this (?:morning|afternoon|evening|week)|currently|at the moment|yesterday|lately|these days)\b", re.I)
+PERSISTENT_CUES = re.compile(r"\b(always|never|every (?:day|week|morning|night)|usually|in general|anymore|any more|generally)\b", re.I)
+STRONG_CUES = re.compile(r"\b(hate|never|always|really|can't stand|cannot stand|seriously)\b", re.I)
+TRAILING_FILLERS = re.compile(r"\s+(?:either|too|as well|also|anymore|any more|though|please)$", re.I)
+
+ALLERGY = re.compile(r"\b(?:i(?:'m| am)\s+)?allergic to\s+([^.!?;,]+)", re.I)
+DIET = re.compile(r"\bi(?:'m| am)\s+(?:a\s+|now\s+)?(vegetarian|vegan|pescatarian|gluten[- ]free|lactose[- ]intolerant|halal|kosher|keto)\b", re.I)
+NOT_DIET = re.compile(r"\bi(?:'m| am)\s+(?:not|no longer)\s+(?:a\s+)?(vegetarian|vegan|pescatarian|keto)\b", re.I)
+FOOD_AVERSION = re.compile(r"\b(?:i\s+)?(?:don't|do not|can't|cannot|never|won't)\s+eat\s+([^.!?;,]+)", re.I)
+NO_LONGER = re.compile(r"\b(?:i\s+)?(?:no longer|don't|do not)\s+(?:do\s+|go\s+|like\s+|enjoy\s+|eat\s+)?([a-z][^.!?;,]*?)\s+(?:anymore|any more)\b|\bi\s+(?:stopped|quit|gave up)\s+([^.!?;,]+)", re.I)
+GOAL = re.compile(r"\b(?:my (?:main )?goal is(?: to)?|i want to|i'm trying to|i am trying to|i'd like to|i would like to|i need to)\s+([^.!?;]+)", re.I)
+TIME_LIMIT = re.compile(r"\bi (?:only )?have (?:about |around )?(\d+\s*(?:min(?:ute)?s?|hours?))\b[^.!?;]*", re.I)
+SCHEDULE = re.compile(r"\bi (?:work|do)\s+(night shifts?|shifts?|long hours|nights|from home|night duty)\b", re.I)
+AVOID = re.compile(r"\b(?:i\s+)?(?:do not like|don't like|dislike|avoid|hate|can't stand|cannot stand|don't enjoy|do not enjoy)\s+(?:doing\s+|going\s+)?([^.!?;,]+)", re.I)
+PREFER = re.compile(r"\b(?:i\s+)?(?:prefer|love|enjoy|(?<!don't )(?<!do not )(?<!n't )like)\s+(?:doing\s+|going\s+)?([^.!?;,]+)", re.I)
+STATE = re.compile(r"\bi(?:'m| am| feel| have been| was)\s+(?:feeling\s+)?(?:so\s+|really\s+|very\s+|quite\s+|a bit\s+)?(tired|exhausted|stressed|anxious|sick|unwell|sore|busy|travell?ing|injured|low|sad|overwhelmed|fine|better|ill)\b[^.!?;]*", re.I)
+
+COMMUNICATION = [
+    (re.compile(r"\b(too long|shorter|more brief|be brief|concise|less text|too much text|tl;?dr)\b", re.I), "Short and concise"),
+    (re.compile(r"\b(too generic|more specific|more personal|not personal)\b", re.I), "Specific to my situation, not generic"),
+    (re.compile(r"\b(simpler|too complicated|too technical|plain language|easier words|jargon)\b", re.I), "Simple, plain language"),
+    (re.compile(r"\b(more detail|more details|explain more|too short|more depth|elaborate)\b", re.I), "More detailed explanations"),
+    (re.compile(r"\b(bullet points?|step[- ]by[- ]step|as a list|numbered)\b", re.I), "Step-by-step lists"),
+    (re.compile(r"\b(friendlier|more friendly|less formal|too formal|too robotic)\b", re.I), "Friendly and informal"),
+]
+
+# kind -> (memory category, default memory type, base importance, profile list field)
+KINDS: dict[str, tuple[str, str, float, Optional[str]]] = {
+    "allergy": ("allergy", "long_term", 1.0, "allergies"),
+    "diet": ("dietary_preference", "long_term", 0.8, "dietary_preferences"),
+    "food_aversion": ("food_aversion", "long_term", 0.75, None),
+    "activity_preference": ("preferred_activities", "long_term", 0.75, "preferred_activities"),
+    "activity_aversion": ("avoided_activities", "long_term", 0.85, "avoided_activities"),
+    "preference": ("preference", "long_term", 0.6, None),
+    "dislike": ("dislike", "long_term", 0.6, None),
+    "goal": ("goal", "long_term", 0.8, "goals"),
+    "constraint": ("constraint", "long_term", 0.7, None),
+    "communication": ("communication_preference", "long_term", 0.7, None),
+    "state": ("state", "session", 0.55, None),
+    "note": ("current_feedback", "session", 0.5, None),
+}
+OPPOSITE = {"preferred_activities": "avoided_activities", "avoided_activities": "preferred_activities",
+            "preference": "dislike", "dislike": "preference"}
+PROFILE_OPPOSITE = {"preferred_activities": "avoided_activities", "avoided_activities": "preferred_activities"}
+SAFETY_CATEGORIES = {"allergy", "health_condition", "medication", "women_health", "health_measurement"}
+HEALTH_CATEGORIES = {"allergy"}
+SESSION_TTL = timedelta(hours=24)
 
 
-AVOID_PATTERN = re.compile(r"\b(?:i\s+)?(?:do not like|don't like|dislike|avoid|hate|can't stand)\s+(?:doing\s+)?([^.!?;,]+)", re.IGNORECASE)
-PREFER_PATTERN = re.compile(r"\b(?:i\s+)?(?:prefer|love|enjoy|(?<!don't )(?<!do not )like)\s+(?:doing\s+)?([^.!?;,]+)", re.IGNORECASE)
-TRAILING_FILLERS = re.compile(r"\s+(?:either|too|as well|also)$", re.IGNORECASE)
+@dataclass
+class FeedbackSignal:
+    kind: str
+    category: str
+    value: str
+    memory_type: str
+    importance: float
+    confidence: float
+    profile_field: Optional[str]
+    clause: str
+    negate: bool = False
 
 
-def classify_activity_feedback(text: str) -> list[dict[str, str]]:
-    changes: list[dict[str, str]] = []
-    for category, pattern in (("avoided_activities", AVOID_PATTERN), ("preferred_activities", PREFER_PATTERN)):
-        for match in pattern.finditer(text):
-            activity = TRAILING_FILLERS.sub("", match.group(1).strip(" .\t\n")).strip()
-            activity = re.sub(r"^(?:to\s+)?", "", activity).strip()
-            if activity:
-                activity = activity[:80]
-                changes.append({"category": category, "activity": activity[:1].upper() + activity[1:]})
+def _tidy(value: str) -> str:
+    value = TRAILING_FILLERS.sub("", value.strip(" .\t\n\"'")).strip()
+    value = re.sub(r"^(?:to|the|a|an|doing)\s+", "", value, flags=re.I).strip()
+    value = value[:80]
+    return value[:1].upper() + value[1:] if value else value
+
+
+def _clauses(text: str) -> list[str]:
+    parts = re.split(r"[.!?;\n]+|\s+but\s+|,\s*(?=i\b)|\s+and\s+(?=i\b)", text, flags=re.I)
+    return [part.strip() for part in parts if part and part.strip()]
+
+
+# ---------------------------------------------------------------- 8.2 ------
+def analyse_feedback(text: str) -> list[FeedbackSignal]:
+    """Semantic analysis: extract intents and entities from free-text feedback."""
+    raw: list[tuple[str, str, str, bool]] = []  # (kind, value, clause, negate)
+    for clause in _clauses(text):
+        matched = False
+        for pattern, preference in COMMUNICATION:
+            if pattern.search(clause):
+                raw.append(("communication", preference, clause, False))
+                matched = True
+        if matched:
+            continue
+        if m := ALLERGY.search(clause):
+            raw.append(("allergy", m.group(1), clause, False))
+            continue
+        if m := NOT_DIET.search(clause):
+            raw.append(("diet", m.group(1), clause, True))
+            continue
+        if m := DIET.search(clause):
+            raw.append(("diet", m.group(1), clause, False))
+            continue
+        if m := FOOD_AVERSION.search(clause):
+            raw.append(("food_aversion", m.group(1), clause, False))
+            continue
+        if m := NO_LONGER.search(clause):
+            value = m.group(1) or m.group(2)
+            kind = "activity_preference" if "activity" in detect_topics(value) else "goal"
+            raw.append((kind, value, clause, True))
+            continue
+        if m := GOAL.search(clause):
+            raw.append(("goal", m.group(1), clause, False))
+            continue
+        if m := TIME_LIMIT.search(clause):
+            raw.append(("constraint", f"Only has {m.group(1)} {clause[m.end(1):m.end()].strip()}".strip(), clause, False))
+            continue
+        if m := SCHEDULE.search(clause):
+            raw.append(("constraint", f"Works {m.group(1)}", clause, False))
+            continue
+        if m := AVOID.search(clause):
+            value = m.group(1)
+            topics = detect_topics(value)
+            kind = "activity_aversion" if "activity" in topics else "food_aversion" if "nutrition" in topics else "dislike"
+            raw.append((kind, value, clause, False))
+            continue
+        if m := PREFER.search(clause):
+            value = m.group(1)
+            kind = "activity_preference" if "activity" in detect_topics(value) else "preference"
+            raw.append((kind, value, clause, False))
+            continue
+        if m := STATE.search(clause):
+            raw.append(("state", m.group(0), clause, False))
+            continue
+        if TEMPORAL_CUES.search(clause):
+            raw.append(("state", clause, clause, False))
+
+    signals: list[FeedbackSignal] = []
+    for kind, value, clause, negate in raw:
+        value = _tidy(value) if kind not in {"state", "constraint"} else value.strip()[:120]
+        if not value:
+            continue
+        category, memory_type, importance, profile_field = KINDS[kind]
+        signals.append(FeedbackSignal(kind=kind, category=category, value=value, memory_type=memory_type,
+                                      importance=importance, confidence=0.9, profile_field=profile_field,
+                                      clause=clause, negate=negate))
+    return signals
+
+
+# ------------------------------------------------------------ 8.3 / 8.4 -----
+def classify_and_score(signals: list[FeedbackSignal], rating: str) -> list[FeedbackSignal]:
+    for signal in signals:
+        if signal.kind in {"allergy", "diet", "communication"} or signal.negate:
+            signal.memory_type = "long_term"
+        elif PERSISTENT_CUES.search(signal.clause):
+            signal.memory_type = "long_term"
+        elif TEMPORAL_CUES.search(signal.clause):
+            signal.memory_type = "session"
+        if signal.memory_type == "session":
+            signal.profile_field = None
+            signal.category = "state" if signal.kind == "state" else signal.category
+        importance = signal.importance
+        if rating == "not_helpful":
+            importance += 0.1  # a correction to a poor answer is highly informative
+        if STRONG_CUES.search(signal.clause):
+            importance += 0.05
+        signal.importance = round(min(1.0, importance), 2)
+    return signals
+
+
+# ---------------------------------------------------------------- 8.5 ------
+def _same(a: str, b: str) -> bool:
+    a, b = a.casefold().strip(), b.casefold().strip()
+    return a == b or (len(a) > 3 and len(b) > 3 and (a in b or b in a))
+
+
+async def _active_memories(db: Any, user_id: str) -> list[dict[str, Any]]:
+    now = datetime.utcnow()
+    return [m async for m in db.memories.find({"user_id": user_id, "active": True})
+            if m.get("expires_at") is None or m["expires_at"] > now]
+
+
+async def _log_update(db: Any, context: dict[str, Any], signal_category: str, value: str, memory_type: str, action: str) -> None:
+    await db.memory_updates.insert_one({
+        "feedback_id": context["feedback_id"], "user_id": context["user_id"], "memory_type": memory_type,
+        "memory_key": signal_category, "memory_value": value, "update_action": action, "created_at": context["now"],
+    })
+
+
+async def _apply_signal(db: Any, user: dict[str, Any], signal: FeedbackSignal, memories: list[dict[str, Any]],
+                        profile_updates: dict[str, list[str]], context: dict[str, Any]) -> list[dict[str, Any]]:
+    changes: list[dict[str, Any]] = []
+    now = context["now"]
+
+    def profile_list(field: str) -> list[str]:
+        return profile_updates.setdefault(field, list(user.get(field) or []))
+
+    if signal.negate:
+        for memory in memories:
+            if memory.get("memory_type") == "long_term" and _same(memory.get("content", ""), signal.value):
+                await db.memories.update_one({"_id": memory["_id"]}, {"$set": {"active": False, "updated_at": now}})
+                memory["active"] = False
+                await _log_update(db, context, memory.get("category", signal.category), memory.get("content", ""), "long_term", "archived")
+        for field in ("preferred_activities", "exercise_preferences", "dietary_preferences", "goals"):
+            current = profile_list(field)
+            remaining = [item for item in current if not _same(item, signal.value)]
+            if len(remaining) != len(current):
+                profile_updates[field] = remaining
+        changes.append({"action": "archived", "description": f"Removed “{signal.value}” from your saved details."})
+        return changes
+
+    if signal.profile_field:
+        current = profile_list(signal.profile_field)
+        if not any(_same(item, signal.value) for item in current):
+            current.append(signal.value)
+        opposite_field = PROFILE_OPPOSITE.get(signal.profile_field)
+        if opposite_field:
+            profile_updates[opposite_field] = [item for item in profile_list(opposite_field) if not _same(item, signal.value)]
+
+    opposite = OPPOSITE.get(signal.category)
+    if opposite:
+        for memory in memories:
+            if memory.get("active") and memory.get("category", "").rstrip("s") == opposite.rstrip("s") and _same(memory.get("content", ""), signal.value):
+                await db.memories.update_one({"_id": memory["_id"]}, {"$set": {"active": False, "updated_at": now}})
+                memory["active"] = False
+                await _log_update(db, context, memory["category"], memory.get("content", ""), memory.get("memory_type", "long_term"), "replaced")
+                changes.append({"action": "replaced", "description": f"“{signal.value}” is no longer listed under {opposite.replace('_', ' ')}."})
+
+    existing = next((m for m in memories if m.get("active") and m.get("memory_type") == signal.memory_type
+                     and m.get("category", "").rstrip("s") == signal.category.rstrip("s")
+                     and _same(m.get("content", ""), signal.value)), None)
+    if existing:
+        confidence = min(1.0, float(existing.get("confidence", 0.5)) + 0.1)
+        importance = max(float(existing.get("importance", 0.5)), signal.importance)
+        await db.memories.update_one({"_id": existing["_id"]}, {"$set": {"confidence": confidence, "importance": importance, "updated_at": now}})
+        await _log_update(db, context, signal.category, signal.value, signal.memory_type, "reinforced")
+        action = "reinforced"
+    else:
+        doc = {
+            "user_id": context["user_id"], "category": signal.category, "content": signal.value,
+            "memory_type": signal.memory_type, "source": "assistant_feedback", "confidence": signal.confidence,
+            "importance": signal.importance, "active": True, "created_at": now, "updated_at": now,
+            "expires_at": now + SESSION_TTL if signal.memory_type == "session" else None,
+            "feedback_id": context["feedback_id"],
+        }
+        result = await db.memories.insert_one(doc)
+        memories.append({**doc, "_id": result.inserted_id})
+        await _log_update(db, context, signal.category, signal.value, signal.memory_type, "added")
+        action = "added"
+    changes.append({"action": action, "description": _describe(signal, action)})
     return changes
 
 
-async def apply_user_feedback(db: Any, user_id: str, correction: str) -> list[dict[str, str]]:
+def _describe(signal: FeedbackSignal, action: str) -> str:
+    verb = "Confirmed" if action == "reinforced" else "Saved"
+    where = "for today" if signal.memory_type == "session" else "for future answers"
+    labels = {
+        "allergy": f"{verb} your allergy: {signal.value}",
+        "diet": f"{verb} your diet: {signal.value}",
+        "food_aversion": f"{verb} a food to avoid: {signal.value}",
+        "activity_preference": f"{verb} {signal.value} as an activity you like",
+        "activity_aversion": f"{verb} {signal.value} as something to avoid",
+        "preference": f"{verb} a preference: {signal.value}",
+        "dislike": f"{verb} something you dislike: {signal.value}",
+        "goal": f"{verb} your goal: {signal.value}",
+        "constraint": f"{verb} a routine constraint: {signal.value}",
+        "communication": f"{verb} how you like answers: {signal.value}",
+        "state": f"{verb} how things are: {signal.value}",
+        "note": f"{verb} your note",
+    }
+    return f"{labels.get(signal.kind, verb)} ({where})."
+
+
+# ---------------------------------------------------------------- 8.6 ------
+async def _reinforce_used_context(db: Any, user_id: str, rated_message: Optional[dict[str, Any]], rating: str,
+                                  had_signals: bool, context: dict[str, Any]) -> int:
+    """Rating-based evolution of the memories that shaped the rated answer."""
+    if not rated_message:
+        return 0
+    memory_ids = {item.get("memory_id") for item in rated_message.get("context_used", []) if item.get("memory_id")}
+    adjusted = 0
+    for memory_id in memory_ids:
+        try:
+            memory = await db.memories.find_one({"_id": ObjectId(memory_id), "user_id": user_id})
+        except InvalidId:
+            continue
+        if not memory or not memory.get("active"):
+            continue
+        if rating == "helpful":
+            await db.memories.update_one({"_id": memory["_id"]}, {"$set": {
+                "confidence": round(min(1.0, float(memory.get("confidence", 0.5)) + 0.05), 3), "updated_at": context["now"]}})
+            await _log_update(db, context, memory["category"], memory.get("content", ""), memory.get("memory_type", "long_term"), "reinforced_by_rating")
+            adjusted += 1
+        elif not had_signals and memory.get("category") not in SAFETY_CATEGORIES:
+            # Unhelpful answer with no explanation: the context it relied on is
+            # weighted down a little. Safety-relevant facts are never weakened.
+            await db.memories.update_one({"_id": memory["_id"]}, {"$set": {
+                "importance": round(max(0.2, float(memory.get("importance", 0.5)) - 0.05), 3), "updated_at": context["now"]}})
+            await _log_update(db, context, memory["category"], memory.get("content", ""), memory.get("memory_type", "long_term"), "weakened_by_rating")
+            adjusted += 1
+    return adjusted
+
+
+async def evolve_twin(db: Any, user_id: str, rating: str, correction: str, feedback_id: str,
+                      rated_message: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Run the full ATEE loop for one piece of feedback."""
     try:
         user_object_id = ObjectId(user_id)
     except InvalidId as exc:
@@ -35,43 +333,50 @@ async def apply_user_feedback(db: Any, user_id: str, correction: str) -> list[di
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    changes = classify_activity_feedback(correction)
-    if not changes:
-        await create_memory(user_id, {
-            "category": "current_feedback",
-            "content": correction,
-            "memory_type": "session",
-            "source": "assistant_feedback",
-            "confidence": 0.6,
-            "importance": 0.5,
-        })
-        return []
+    now = datetime.utcnow()
+    context = {"user_id": user_id, "feedback_id": feedback_id, "now": now}
+    signals = classify_and_score(analyse_feedback(correction), rating) if correction else []
 
-    updates: dict[str, list[str]] = {}
-    for change in changes:
-        field = change["category"]
-        existing = list(user.get(field, []))
-        activity = change["activity"]
-        if not any(item.casefold() == activity.casefold() for item in existing):
-            existing.append(activity)
-        updates[field] = existing
-    await db.users.update_one({"_id": user_object_id}, {"$set": updates})
+    skipped: list[str] = []
+    if str(user.get("health_consent") or "").casefold() == "no":
+        skipped = [s.value for s in signals if s.category in HEALTH_CATEGORIES]
+        signals = [s for s in signals if s.category not in HEALTH_CATEGORIES]
+    if correction and not signals and not skipped:
+        signals = [FeedbackSignal(kind="note", category="current_feedback", value=correction[:500], memory_type="session",
+                                  importance=0.5, confidence=0.6, profile_field=None, clause=correction)]
+
+    memories = await _active_memories(db, user_id)
+    profile_updates: dict[str, list[str]] = {}
+    applied: list[dict[str, Any]] = []
+    for signal in signals:
+        for change in await _apply_signal(db, user, signal, memories, profile_updates, context):
+            applied.append({**asdict(signal), **change, "activity": signal.value})
+
+    if profile_updates:
+        await db.users.update_one({"_id": user_object_id}, {"$set": {**profile_updates, "updated_at": now}})
+
+    had_signals = any(signal.kind != "note" for signal in signals)
+    adjusted = await _reinforce_used_context(db, user_id, rated_message, rating, had_signals, context)
 
     twin = await db.digital_twins.find_one({"user_id": user_id})
-    if twin:
-        profile = {**twin.get("profile", {}), **updates}
-        await db.digital_twins.update_one(
-            {"_id": twin["_id"]},
-            {"$set": {"profile": profile, "updated_at": datetime.utcnow(), "version": twin.get("version", 1) + 1}},
-        )
+    version = (twin or {}).get("version", 1) + (1 if applied or adjusted else 0)
+    if twin and (applied or adjusted):
+        await db.digital_twins.update_one({"_id": twin["_id"]}, {"$set": {
+            "profile": {**twin.get("profile", {}), **profile_updates}, "updated_at": now, "version": version}})
 
-    for change in changes:
-        await create_memory(user_id, {
-            "category": change["category"],
-            "content": change["activity"],
-            "memory_type": "long_term",
-            "source": "assistant_feedback",
-            "confidence": 0.85,
-            "importance": 0.8,
-        })
-    return changes
+    descriptions = [change["description"] for change in applied]
+    if skipped:
+        descriptions.append(f"Not saved because sharing health details is turned off: {', '.join(skipped)}.")
+    if adjusted:
+        descriptions.append(f"{'Strengthened' if rating == 'helpful' else 'Lowered the weight of'} {adjusted} saved detail(s) used in this answer.")
+    summary = " ".join(descriptions) or f"Assistant response marked {rating.replace('_', ' ')}."
+    await db.twin_history.insert_one({"user_id": user_id, "event_type": "twin_evolved" if applied or adjusted else "response_feedback",
+                                      "summary": summary, "feedback_id": feedback_id, "version": version, "created_at": now})
+    memory_types = {change["memory_type"] for change in applied}
+    return {
+        "applied_changes": applied,
+        "memory_type": "long_term" if "long_term" in memory_types else "session" if memory_types else None,
+        "twin_version": version,
+        "summary": summary,
+        "reinforced_memories": adjusted,
+    }

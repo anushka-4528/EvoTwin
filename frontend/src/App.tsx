@@ -23,7 +23,7 @@ const navItems = [
   { to: '/settings', label: 'Settings' },
 ]
 
-const API_BASE_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8002/api'
+const API_BASE_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8000/api'
 const AUTH_TOKEN_KEY = 'vitatwin_access_token'
 
 type ApiErrorBody = { detail?: string | { msg?: string }[] }
@@ -54,8 +54,17 @@ type ChatMessage = {
   content: string
   created_at: string
   evidence?: { title?: string; source?: string; url?: string }[]
-  context_used?: { label: string; value: string; source: string }[]
+  context_used?: UsedContextItem[]
 }
+type UsedContextItem = { label: string; value: string; source: string; section?: string; score?: number; reason?: string }
+type ContextProfile = {
+  query_topics: string[]
+  sections: Record<string, UsedContextItem[]>
+  excluded: { label: string; value: string; source: string; reason: string }[]
+  conflicts: { value: string; kept: string; discarded: string; reason: string }[]
+  stats: { discovered: number; validated: number; selected: number }
+}
+type PromptSlots = { domain: string; role: string; tone: string; filters: string[]; risk_flags: string[] }
 type ChatAnswer = {
   message: ChatMessage
   response_text: string
@@ -66,7 +75,9 @@ type ChatAnswer = {
   uncertainty: string
   safety_notice: string
   follow_up_question?: string | null
-  context_used: { label: string; value: string; source: string }[]
+  context_used: UsedContextItem[]
+  context_profile?: ContextProfile
+  prompt_slots?: PromptSlots
 }
 type HealthLog = {
   id: string
@@ -775,13 +786,13 @@ function ChatPage() {
     setIsSendingFeedback(true)
     setFeedbackMessage('')
     try {
-      const result = await apiRequest<{ applied_changes: { category: string; activity: string }[]; memory_type?: string | null }>(
+      const result = await apiRequest<{ applied_changes: { description: string }[]; summary: string; twin_version: number }>(
         `/chat/sessions/${activeSessionId}/feedback`,
-        { method: 'POST', body: JSON.stringify({ rating: feedbackRating, correction: correction.trim() || null }) },
+        { method: 'POST', body: JSON.stringify({ rating: feedbackRating, correction: correction.trim() || null, message_id: answer?.message.id ?? null }) },
       )
       setFeedbackMessage(result.applied_changes.length
-        ? `Your preferences were updated: ${result.applied_changes.map((change) => change.category === 'avoided_activities' ? `${change.activity} marked as something to avoid` : `${change.activity} added to activities you like`).join('; ')}.`
-        : correction.trim() ? 'Your note was saved for today and may help with this conversation.' : 'Thanks, your feedback was recorded.')
+        ? `Your digital twin was updated (version ${result.twin_version}). ${result.summary}`
+        : 'Thanks, your feedback was recorded.')
       setCorrection('')
     } catch (feedbackError) {
       setFeedbackMessage(feedbackError instanceof Error ? feedbackError.message : 'Unable to record feedback.')
@@ -857,11 +868,9 @@ function ChatPage() {
               {showContext ? 'Hide details' : 'What shaped this answer?'}
             </button>
             {showContext && (
-              <div className="used-context-list">
-                {contextUsed.length ? contextUsed.map((item, index) => (
-                  <div className="used-context-item" key={`${item.label}-${index}`}><strong>{item.label}</strong><span>{item.value}</span><small>{({ profile: 'Your profile', 'recent journal': 'Your journal', 'long-term memory': 'Saved preferences', 'session memory': 'Notes for today', 'current conversation': 'This conversation' } as Record<string, string>)[item.source] ?? item.source}</small></div>
-                )) : <p className="text-copy">I didn’t use any saved details for this question.</p>}
-              </div>
+              answer.context_profile
+                ? <AnswerTrace profile={answer.context_profile} slots={answer.prompt_slots} />
+                : <UsedContextList items={contextUsed} />
             )}
             <form className="response-feedback" onSubmit={(event) => void submitFeedback(event)}>
               <h4>Was this answer useful?</h4>
@@ -878,6 +887,66 @@ function ChatPage() {
           <p className="text-copy">Your answer and the details that shaped it will appear here.</p>
         )}
       </div>
+    </div>
+  )
+}
+
+const contextSourceNames: Record<string, string> = {
+  profile: 'Your profile',
+  'recent journal': 'Your journal',
+  'long-term memory': 'Saved preferences',
+  'session memory': 'Notes for today',
+  'current conversation': 'This conversation',
+}
+
+function UsedContextList({ items }: { items: UsedContextItem[] }) {
+  if (!items.length) return <p className="text-copy">I didn’t use any saved details for this question.</p>
+  return (
+    <div className="used-context-list">
+      {items.map((item, index) => (
+        <div className="used-context-item" key={`${item.label}-${index}`}>
+          <strong>{item.label}</strong>
+          <span>{item.value}</span>
+          <small>{contextSourceNames[item.source] ?? item.source}{item.score !== undefined ? ` · ${Math.round(item.score * 100)}%` : ''}</small>
+          {item.reason && <em className="used-context-reason">{item.reason}</em>}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function AnswerTrace({ profile, slots }: { profile: ContextProfile; slots?: PromptSlots }) {
+  const sections = Object.entries(profile.sections)
+  return (
+    <div className="answer-trace">
+      <p className="text-copy">
+        EvoTwin checked {profile.stats.discovered} saved detail(s), kept {profile.stats.validated} after validation, and used {profile.stats.selected} that matched your question.
+      </p>
+      {sections.length ? sections.map(([title, items]) => (
+        <section className="context-section" key={title}>
+          <h4>{title}</h4>
+          <UsedContextList items={items} />
+        </section>
+      )) : <p className="text-copy">I didn’t use any saved details for this question.</p>}
+      {profile.conflicts.length > 0 && (
+        <ContextList title="Resolved contradictions" items={profile.conflicts.map((conflict) => `“${conflict.value}”: kept ${conflict.kept.toLowerCase()} (${conflict.reason})`)} />
+      )}
+      {slots && (
+        <section className="context-section">
+          <h4>How the answer was shaped</h4>
+          <p className="text-copy"><strong>Role:</strong> {slots.role}<br /><strong>Tone:</strong> {slots.tone}</p>
+          <details>
+            <summary>Safety rules applied ({slots.filters.length})</summary>
+            <ul className="bullet-list">{slots.filters.map((rule, index) => <li key={index}>{rule}</li>)}</ul>
+          </details>
+        </section>
+      )}
+      {profile.excluded.length > 0 && (
+        <details className="context-section">
+          <summary>Details left out ({profile.excluded.length})</summary>
+          <ul className="bullet-list">{profile.excluded.map((item, index) => <li key={index}><strong>{item.label}</strong>: {item.reason}</li>)}</ul>
+        </details>
+      )}
     </div>
   )
 }

@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ArrowRight, Check, ChevronLeft, HeartPulse, ShieldCheck, Sparkles } from 'lucide-react'
 
-const API_BASE_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8002/api'
+const API_BASE_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8000/api'
 const AUTH_TOKEN_KEY = 'vitatwin_access_token'
 
 type ProfileUser = {
