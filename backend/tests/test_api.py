@@ -45,20 +45,41 @@ def test_health_log_and_wellness_summary():
 
 
 def test_chat_demo_flow(monkeypatch):
-    monkeypatch.setattr(get_settings(), "demo_mode", True)
+    monkeypatch.setattr(get_settings(), "demo_mode", False)
     payload = {"email": "chat@example.com", "password": "secret123", "full_name": "Chat User"}
     register = client.post("/api/auth/register", json=payload)
     token = register.json()["access_token"]
 
-    session = client.post("/api/chat/sessions", json={"title": "Demo conversation"}, headers={"Authorization": f"Bearer {token}"})
+    session = client.post("/api/chat/sessions", json={"title": "AI conversation"}, headers={"Authorization": f"Bearer {token}"})
     assert session.status_code == 200
     session_id = session.json()["id"]
 
+    async def fake_generate(prompt, history):
+        assert "morning exercise" in prompt.user_prompt
+        return {
+            "response_text": "A later morning activity can fit your college schedule.",
+            "personalized_observations": ["You mentioned a college schedule."],
+            "recommendations": ["Try a short walk after class."],
+            "rationale": "The suggestion is matched to your schedule context.",
+            "evidence_sources": [],
+            "uncertainty": "Your exact schedule may vary.",
+            "safety_notice": "This is educational wellness guidance.",
+            "follow_up_question": None,
+        }
+
+    monkeypatch.setattr("app.api.chat.generate_gemini_response", fake_generate)
     resp = client.post(f"/api/chat/sessions/{session_id}/messages", json={"content": "I have morning exercise issues due to college."}, headers={"Authorization": f"Bearer {token}"})
     assert resp.status_code == 200
     body = resp.json()
-    assert "response_text" in body
-    assert "recommendations" in body
+    assert body["response_text"] == "A later morning activity can fit your college schedule."
+    assert "Walking" not in body["response_text"]
+
+    conversation = client.get(f"/api/chat/sessions/{session_id}", headers={"Authorization": f"Bearer {token}"})
+    assert conversation.status_code == 200
+    messages = conversation.json()["messages"]
+    assert [message["role"] for message in messages] == ["user", "assistant"]
+    assert messages[0]["content"] == "I have morning exercise issues due to college."
+    assert messages[1]["content"] == body["response_text"]
 
 
 def test_full_digital_twin_onboarding_memory_and_feedback_flow(monkeypatch):
@@ -99,13 +120,14 @@ def test_full_digital_twin_onboarding_memory_and_feedback_flow(monkeypatch):
         "preferred_activities": ["Walking"],
         "avoided_activities": ["Running"],
         "health_consent": "Yes",
+        "health_history": "Sensitive history",
         "health_conditions": ["Asthma"],
         "health_measurements_consent": "Yes",
         "blood_pressure_systolic": 118,
         "blood_pressure_diastolic": 76,
         "heart_rate": 68,
         "blood_glucose": 92,
-        "allergies": ["Food allergy"],
+        "allergies": ["Peanuts"],
         "medications_status": "Yes",
         "medications_details": "Daily medication",
     })
@@ -152,13 +174,118 @@ def test_full_digital_twin_onboarding_memory_and_feedback_flow(monkeypatch):
     assert "Yoga" not in evolved_twin["profile"]["preferred_activities"]
     assert "Cycling" in evolved_twin["profile"]["preferred_activities"]
 
+    conflicting_preference = client.post(
+        f"/api/chat/sessions/{session_id}/feedback",
+        headers=headers,
+        json={"rating": "not_helpful", "correction": "I prefer running."},
+    ).json()
+    activity_proposal = conflicting_preference["pending_change"]
+    assert activity_proposal["category"] == "preferred_activities"
+    assert "Running" in client.get("/api/twin", headers=headers).json()["profile"]["avoided_activities"]
+    activity_confirmation = client.post(
+        f"/api/twin/evolution/{activity_proposal['id']}/confirm",
+        headers=headers,
+    )
+    assert activity_confirmation.status_code == 200
+    evolved_twin = client.get("/api/twin", headers=headers).json()
+    assert "Running" in evolved_twin["profile"]["preferred_activities"]
+    assert "Running" not in evolved_twin["profile"]["avoided_activities"]
+    assert not any(
+        memory["category"] == "avoided_activity" and memory["content"] == "Running"
+        for memory in evolved_twin["long_term_memories"]
+    )
+
+    temporary_feedback = client.post(
+        f"/api/chat/sessions/{session_id}/feedback",
+        headers=headers,
+        json={"rating": "not_helpful", "correction": "I have a headache today."},
+    )
+    assert temporary_feedback.json()["memory_type"] == "session"
+    assert len(client.get("/api/memory?memory_type=session", headers=headers).json()) == 1
+    repeated_temporary_feedback = client.post(
+        f"/api/chat/sessions/{session_id}/feedback",
+        headers=headers,
+        json={"rating": "not_helpful", "correction": "I have a headache today."},
+    )
+    assert repeated_temporary_feedback.status_code == 200
+    assert len(client.get("/api/memory?memory_type=session", headers=headers).json()) == 1
+
+    irrelevant_feedback = client.post(
+        f"/api/chat/sessions/{session_id}/feedback",
+        headers=headers,
+        json={"rating": "not_helpful", "correction": "That recommendation was irrelevant."},
+    )
+    assert irrelevant_feedback.json()["classification"] == "general_feedback"
+    assert len(client.get("/api/memory?memory_type=session", headers=headers).json()) == 1
+
+    diet_proposal = client.post(
+        f"/api/chat/sessions/{session_id}/feedback",
+        headers=headers,
+        json={"rating": "not_helpful", "correction": "I no longer eat dairy."},
+    )
+    pending_change = diet_proposal.json()["pending_change"]
+    assert pending_change["value"] == "Avoid dairy"
+    assert any(
+        item["id"] == pending_change["id"]
+        for item in client.get("/api/twin/evolution/pending", headers=headers).json()
+    )
+    before_confirmation = client.get("/api/twin", headers=headers).json()
+    assert "Avoid dairy" not in before_confirmation["profile"]["dietary_preferences"]
+    confirmed = client.post(
+        f"/api/twin/evolution/{pending_change['id']}/confirm",
+        headers=headers,
+    )
+    assert confirmed.status_code == 200
+    after_confirmation = client.get("/api/twin", headers=headers).json()
+    assert "Avoid dairy" in after_confirmation["profile"]["dietary_preferences"]
+    follow_up_session = client.post(
+        "/api/chat/sessions",
+        headers=headers,
+        json={"title": "Diet follow-up"},
+    ).json()
+    follow_up = client.post(
+        f"/api/chat/sessions/{follow_up_session['id']}/messages",
+        headers=headers,
+        json={"content": "What meals fit my diet?"},
+    )
+    assert follow_up.status_code == 200
+    assert any(
+        "Avoid dairy" in item["value"]
+        for item in follow_up.json()["context_used"]
+        if item["label"] == "Dietary preferences"
+    )
+    rejected_proposal = client.post(
+        f"/api/chat/sessions/{session_id}/feedback",
+        headers=headers,
+        json={"rating": "not_helpful", "correction": "I switched to vegan."},
+    ).json()["pending_change"]
+    rejected = client.post(
+        f"/api/twin/evolution/{rejected_proposal['id']}/reject",
+        headers=headers,
+    )
+    assert rejected.status_code == 200
+    assert "Vegan" not in client.get("/api/twin", headers=headers).json()["profile"]["dietary_preferences"]
+
+    allergy_proposal = client.post(
+        f"/api/chat/sessions/{session_id}/feedback",
+        headers=headers,
+        json={"rating": "not_helpful", "correction": "I'm not allergic to Peanuts anymore."},
+    ).json()["pending_change"]
+    assert "Peanuts" in client.get("/api/twin", headers=headers).json()["profile"]["allergies"]
+    allergy_confirmed = client.post(
+        f"/api/twin/evolution/{allergy_proposal['id']}/confirm",
+        headers=headers,
+    )
+    assert allergy_confirmed.status_code == 200
+    assert "Peanuts" not in client.get("/api/twin", headers=headers).json()["profile"]["allergies"]
+
     session_memory = client.post("/api/memory", headers=headers, json={
         "category": "mood",
         "content": "Feeling low energy today",
         "memory_type": "session",
     })
     assert session_memory.status_code == 200, session_memory.text
-    assert len(client.get("/api/twin", headers=headers).json()["session_memories"]) == 1
+    assert len(client.get("/api/twin", headers=headers).json()["session_memories"]) == 2
     cleared = client.delete("/api/memory/session", headers=headers)
     assert cleared.status_code == 200, cleared.text
     assert client.get("/api/twin", headers=headers).json()["session_memories"] == []
@@ -171,6 +298,7 @@ def test_full_digital_twin_onboarding_memory_and_feedback_flow(monkeypatch):
     login = client.post("/api/auth/login", json={"email": email, "password": "updated-secret"})
     assert login.status_code == 200, login.text
 
+    monkeypatch.setattr("app.services.memory_service.vector_memory_service.delete_memory", lambda _: True)
     declined_health = client.post("/api/auth/onboarding", headers=headers, json={
         "full_name": "Flow Test User",
         "age": 29,
@@ -203,3 +331,121 @@ def test_full_digital_twin_onboarding_memory_and_feedback_flow(monkeypatch):
     declined_twin = client.get("/api/twin", headers=headers).json()
     active_categories = {memory["category"] for memory in declined_twin["long_term_memories"]}
     assert not {"health_condition", "health_measurement", "women_health"} & active_categories
+
+
+def test_profile_edits_sync_memories_and_revoke_sensitive_information(monkeypatch):
+    monkeypatch.setattr("app.services.memory_service.vector_memory_service.delete_memory", lambda _: True)
+    email = f"profile-sync-{uuid.uuid4().hex}@example.com"
+    register = client.post("/api/auth/register", json={
+        "email": email,
+        "password": "initial-secret",
+        "full_name": "Profile Test User",
+    })
+    assert register.status_code == 200, register.text
+    headers = {"Authorization": f"Bearer {register.json()['access_token']}"}
+
+    onboarding = client.post("/api/auth/onboarding", headers=headers, json={
+        "full_name": "Profile Test User",
+        "age": 31,
+        "gender": "Prefer not to say",
+        "goals": ["Build stamina"],
+        "activity_level": "moderate",
+        "dietary_preferences": ["Vegetarian"],
+        "sleep_hours": 7,
+        "exercise_preferences": ["Cycling"],
+        "preferred_activities": ["Walking"],
+        "avoided_activities": [],
+        "health_consent": "Yes",
+        "health_conditions": ["Asthma"],
+        "health_history": "Asthma history",
+    })
+    assert onboarding.status_code == 200, onboarding.text
+
+    edited = client.put("/api/auth/me", headers=headers, json={
+        "goals": ["Improve endurance"],
+        "dietary_preferences": ["Vegan"],
+        "health_history": "Updated health history",
+    })
+    assert edited.status_code == 200, edited.text
+    twin = client.get("/api/twin", headers=headers).json()
+    active_memories = twin["long_term_memories"]
+    assert any(item["category"] == "goal" and item["content"] == "Improve endurance" for item in active_memories)
+    assert not any(item["category"] == "goal" and item["content"] == "Build stamina" for item in active_memories)
+    assert any(item["category"] == "dietary_preference" and item["content"] == "Vegan" for item in active_memories)
+    assert not any(item["category"] == "dietary_preference" and item["content"] == "Vegetarian" for item in active_memories)
+    assert any(item["category"] == "health_history" and item["content"] == "Updated health history" for item in active_memories)
+
+    revoked = client.put("/api/auth/me", headers=headers, json={"health_consent": "No"})
+    assert revoked.status_code == 200, revoked.text
+    assert revoked.json()["health_history"] is None
+    assert revoked.json()["health_conditions"] == []
+    remaining = client.get("/api/twin", headers=headers).json()["long_term_memories"]
+    assert not any(item["category"] in {"health_history", "health_condition"} for item in remaining)
+
+    denied = client.put("/api/auth/me", headers=headers, json={"health_history": "Not consented"})
+    assert denied.status_code == 400
+
+
+def test_consent_revocation_fails_closed_when_vector_cleanup_fails(monkeypatch):
+    monkeypatch.setattr("app.services.memory_service.vector_memory_service.delete_memory", lambda _: False)
+    email = f"consent-failure-{uuid.uuid4().hex}@example.com"
+    register = client.post("/api/auth/register", json={
+        "email": email,
+        "password": "initial-secret",
+        "full_name": "Consent Test User",
+    })
+    assert register.status_code == 200, register.text
+    headers = {"Authorization": f"Bearer {register.json()['access_token']}"}
+
+    onboarding = client.post("/api/auth/onboarding", headers=headers, json={
+        "full_name": "Consent Test User",
+        "age": 31,
+        "gender": "Prefer not to say",
+        "goals": ["Build stamina"],
+        "activity_level": "moderate",
+        "dietary_preferences": [],
+        "sleep_hours": 7,
+        "exercise_preferences": [],
+        "preferred_activities": [],
+        "avoided_activities": [],
+        "health_consent": "Yes",
+        "health_history": "Sensitive history",
+    })
+    assert onboarding.status_code == 200, onboarding.text
+
+    revoked = client.put("/api/auth/me", headers=headers, json={"health_consent": "No"})
+    assert revoked.status_code == 503
+    current = client.get("/api/auth/me", headers=headers).json()
+    assert current["health_consent"] == "Yes"
+    assert current["health_history"] == "Sensitive history"
+
+
+def test_research_evaluation_endpoint_reports_only_existing_run(monkeypatch, tmp_path):
+    import json
+    from app.api import research
+
+    email = f"research-{uuid.uuid4().hex}@example.com"
+    register = client.post("/api/auth/register", json={
+        "email": email,
+        "password": "initial-secret",
+        "full_name": "Research Test User",
+    })
+    headers = {"Authorization": f"Bearer {register.json()['access_token']}"}
+
+    actual_report = client.get("/api/research/evaluation", headers=headers)
+    assert actual_report.status_code == 200
+    assert actual_report.json()["status"] == "completed"
+    assert actual_report.json()["report"]["retrieval_comparison"]["evotwin_accm"]["precision_at_3"] == 0.4167
+
+    report_path = tmp_path / "evaluation_report.json"
+    monkeypatch.setattr(research, "EVALUATION_REPORT_PATH", report_path)
+    not_run = client.get("/api/research/evaluation", headers=headers)
+    assert not_run.status_code == 200
+    assert not_run.json()["status"] == "not_run"
+    assert not_run.json()["report"] is None
+
+    expected_report = {"retrieval_comparison": {"evotwin_accm": {"precision_at_3": 0.5}}}
+    report_path.write_text(json.dumps(expected_report), encoding="utf-8")
+    completed = client.get("/api/research/evaluation", headers=headers)
+    assert completed.json()["status"] == "completed"
+    assert completed.json()["report"] == expected_report

@@ -25,6 +25,7 @@ from bson import ObjectId
 from bson.errors import InvalidId
 from fastapi import HTTPException
 
+from app.services.memory_service import create_memory, sync_vector_index_entry
 from app.services.semantic import detect_topics
 
 TEMPORAL_CUES = re.compile(r"\b(today|tonight|right now|this (?:morning|afternoon|evening|week)|currently|at the moment|yesterday|lately|these days)\b", re.I)
@@ -187,6 +188,231 @@ def classify_and_score(signals: list[FeedbackSignal], rating: str) -> list[Feedb
             importance += 0.05
         signal.importance = round(min(1.0, importance), 2)
     return signals
+
+
+def classify_feedback(text: str) -> dict[str, Any]:
+    signals = analyse_feedback(text)
+    activity_changes = []
+    preferred = set()
+    avoided = set()
+    for signal in signals:
+        if signal.kind == "activity_preference":
+            activity_changes.append({"category": "preferred_activities", "activity": signal.value})
+            preferred.add(signal.value.casefold())
+        elif signal.kind == "activity_aversion":
+            activity_changes.append({"category": "avoided_activities", "activity": signal.value})
+            avoided.add(signal.value.casefold())
+
+    if preferred.intersection(avoided):
+        return {
+            "classification": "contradiction",
+            "memory_type": None,
+            "activity_changes": [],
+            "pending_change": None,
+            "clarification_required": "That feedback contains conflicting activity preferences. Which should I remember?",
+        }
+    if activity_changes:
+        return {
+            "classification": "preference_correction",
+            "memory_type": "long_term",
+            "activity_changes": activity_changes,
+            "pending_change": None,
+            "clarification_required": None,
+        }
+
+    allergy_correction = re.search(
+        r"\b(?:not allergic to|no longer allergic to|don't have an allergy to|do not have an allergy to)\s+([^.!?;,]+)",
+        text,
+        re.I,
+    )
+    if allergy_correction:
+        value = _tidy(allergy_correction.group(1))
+        return {
+            "classification": "sensitive_correction",
+            "memory_type": None,
+            "activity_changes": [],
+            "pending_change": {
+                "category": "allergies",
+                "operation": "remove",
+                "value": value,
+                "requires_confirmation": True,
+            },
+            "clarification_required": None,
+        }
+    if re.search(r"\b(?:allerg(?:y|ic)|allergies)\b", text, re.I) and re.search(
+        r"\b(?:no longer|don't|do not|not|never|anymore)\b", text, re.I,
+    ):
+        return {
+            "classification": "needs_clarification",
+            "memory_type": None,
+            "activity_changes": [],
+            "pending_change": None,
+            "clarification_required": "Which allergy should be corrected?",
+        }
+
+    diet_change = re.search(
+        r"\bno longer eat\s+([^.!?;,]+)|\b(?:switched to|now follow)\s+(?:a\s+)?(vegan|vegetarian|pescatarian|keto)\b",
+        text,
+        re.I,
+    )
+    if diet_change:
+        food = diet_change.group(1)
+        diet = diet_change.group(2)
+        value = f"Avoid {food.strip()}" if food else _tidy(diet)
+        return {
+            "classification": "persistent_lifestyle_change",
+            "memory_type": None,
+            "activity_changes": [],
+            "pending_change": {
+                "category": "dietary_preferences",
+                "action": "add",
+                "value": value,
+                "requires_confirmation": True,
+            },
+            "clarification_required": None,
+        }
+
+    if re.search(r"\b(headache|pain|soreness|nausea|fatigue|dizziness|low energy)\b", text, re.I) and (
+        TEMPORAL_CUES.search(text) or re.search(r"\b(?:have|had|feel|feeling)\b", text, re.I)
+    ):
+        return {
+            "classification": "temporary_circumstance",
+            "memory_type": "session",
+            "activity_changes": [],
+            "session_memory": {
+                "category": "symptom",
+                "content": text.strip(),
+                "expiry": timedelta(hours=24),
+                "confidence": 0.75,
+            },
+            "pending_change": None,
+        }
+
+    general_feedback = bool(re.search(r"\b(irrelevant|not helpful|unhelpful|too generic)\b", text, re.I))
+    return {
+        "classification": "general_feedback" if general_feedback else "unclassified",
+        "memory_type": None,
+        "activity_changes": [],
+        "pending_change": None,
+    }
+
+
+async def resolve_evolution_change(
+    db: Any,
+    user_id: str,
+    event_id: str,
+    *,
+    confirmed: bool,
+) -> dict[str, Any]:
+    try:
+        object_id = ObjectId(event_id)
+    except InvalidId as exc:
+        raise HTTPException(status_code=404, detail="Proposed change not found") from exc
+
+    event = await db.twin_history.find_one({
+        "_id": object_id,
+        "user_id": user_id,
+        "event_type": "evolution_proposed",
+        "status": "pending",
+    })
+    if not event:
+        raise HTTPException(status_code=404, detail="Proposed change not found")
+
+    now = datetime.utcnow()
+    if not confirmed:
+        await db.twin_history.update_one({"_id": object_id}, {"$set": {
+            "status": "rejected",
+            "confirmation_received": False,
+            "resolved_at": now,
+            "summary": "A proposed profile change was declined.",
+        }})
+        return {"status": "rejected"}
+
+    field = event["category"]
+    operation = event.get("operation", "add")
+    if field not in {"allergies", "dietary_preferences", "preferred_activities", "avoided_activities"} or operation not in {"add", "remove"}:
+        raise HTTPException(status_code=400, detail="Unsupported profile change")
+
+    try:
+        user_object_id = ObjectId(user_id)
+    except InvalidId as exc:
+        raise HTTPException(status_code=401, detail="Invalid user token") from exc
+    user = await db.users.find_one({"_id": user_object_id})
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    value = str(event["new_value"])
+    values = list(user.get(field) or [])
+    if operation == "add":
+        if not any(str(item).casefold() == value.casefold() for item in values):
+            values.append(value)
+    else:
+        values = [item for item in values if str(item).casefold() != value.casefold()]
+    profile_updates = {field: values}
+
+    activity_fields = {"preferred_activities", "avoided_activities"}
+    if field in activity_fields:
+        opposite = "avoided_activities" if field == "preferred_activities" else "preferred_activities"
+        opposite_values = [item for item in (user.get(opposite) or []) if str(item).casefold() != value.casefold()]
+        profile_updates[opposite] = opposite_values
+
+    await db.users.update_one({"_id": user_object_id}, {"$set": profile_updates})
+    twin = await db.digital_twins.find_one({"user_id": user_id})
+    version_before = int(twin.get("version", 1)) if twin else int(event.get("version_before", 1))
+    if twin:
+        profile = dict(twin.get("profile") or {})
+        profile.update(profile_updates)
+        await db.digital_twins.update_one({"_id": twin["_id"]}, {"$set": {
+            "profile": profile,
+            "updated_at": now,
+            "version": version_before + 1,
+        }})
+
+    category = {
+        "preferred_activities": "preferred_activity",
+        "avoided_activities": "avoided_activity",
+        "allergies": "allergy",
+        "dietary_preferences": "dietary_preference",
+    }[field]
+    async for memory in db.memories.find({"user_id": user_id, "active": True}):
+        if memory.get("content", "").casefold() != value.casefold():
+            continue
+        if memory.get("category") == category and operation == "remove":
+            memory.update({"active": False, "vector_sync_status": "pending_delete"})
+            await db.memories.update_one({"_id": memory["_id"]}, {"$set": {
+                "active": False,
+                "updated_at": now,
+                "vector_sync_status": "pending_delete",
+            }})
+            await sync_vector_index_entry(db, memory)
+        elif field in activity_fields and memory.get("category") in {"preferred_activity", "avoided_activity"} and memory.get("category") != category:
+            memory.update({"active": False, "vector_sync_status": "pending_delete"})
+            await db.memories.update_one({"_id": memory["_id"]}, {"$set": {
+                "active": False,
+                "updated_at": now,
+                "vector_sync_status": "pending_delete",
+            }})
+            await sync_vector_index_entry(db, memory)
+
+    if operation == "add":
+        await create_memory(user_id, {
+            "category": category,
+            "content": value,
+            "memory_type": "long_term",
+            "source": "confirmed_chat_feedback",
+            "confidence": float(event.get("confidence", 0.8)),
+            "importance": 0.8,
+        })
+
+    await db.twin_history.update_one({"_id": object_id}, {"$set": {
+        "status": "confirmed",
+        "confirmation_received": True,
+        "resolved_at": now,
+        "version_before": version_before,
+        "version_after": version_before + 1,
+        "summary": "Your confirmed profile change was saved.",
+    }})
+    return {"status": "confirmed", "memory_type": "long_term", "version": version_before + 1}
 
 
 # ---------------------------------------------------------------- 8.5 ------

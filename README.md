@@ -8,6 +8,8 @@ EvoTwin is an educational wellness app that helps people track daily well-being,
 - Record sleep, activity, hydration, food choices, stress, and notes
 - Ask the assistant questions and see which personal details shaped its answer
 - Keep preferences for future suggestions and separate notes for today
+- Review and confirm sensitive or persistent profile changes suggested from feedback
+- Upload text-based medical reports for excerpt review; save only excerpts you confirm
 - Review progress, try different daily values, and update your profile
 - Download or delete your saved information
 - Use built-in example suggestions without connecting another AI service
@@ -96,6 +98,25 @@ Relevance scoring is lexical and topic-based by default. Set `SEMANTIC_BACKEND=c
 cd backend && pytest -q tests
 ```
 
+## Architecture
+
+- **Response Personalization Engine (RPE):** composes the user's question and selected profile, journal, memory, and conversation context into the structured response contract used by Gemini.
+- **Adaptive Context and Memory Management (ACCM):** filters irrelevant or expired context, ranks candidates, and structures the selected profile, journal, conversation, and memory facts. The normalized relevance score weights topic match (30%), semantic similarity (20%), importance (15%), confidence (15%), freshness (10%), and source reliability (10%).
+- **Hierarchical memory:** long-term profile preferences are separate from expiring session memories. MongoDB stores the source-of-truth records; ChromaDB supplies optional semantic retrieval. User-approved profile edits synchronize the relevant active memories.
+- **Adaptive Twin Evolution Engine (ATEE):** classifies feedback into profile corrections, temporary circumstances, sensitive or persistent proposals, contradictions, and general feedback. Sensitive or persistent proposals require confirmation before they change the profile.
+- **Research evaluation:** a deterministic local benchmark measures retrieval precision/recall and ATEE classification/layer accuracy on a small curated fixture. It does not call Gemini or measure generated-answer quality.
+
+## Medical report review
+
+The optional authenticated API accepts text-based PDF reports at `POST /api/reports` (maximum 5 MB and 30 pages). It extracts bounded excerpts for user review; scanned PDFs/OCR are not supported, and the original PDF is discarded. Excerpts are not saved to memory until explicitly confirmed.
+
+- `GET /api/reports` lists the signed-in user's review records.
+- `POST /api/reports/{report_id}/confirm` saves one selected excerpt as long-term memory.
+- `POST /api/reports/{report_id}/reject` records a decision without saving the excerpt.
+- `DELETE /api/reports/{report_id}` deletes the review record. Any excerpt already confirmed remains in Saved preferences until separately deleted.
+
+Extraction is heuristic and is not medical interpretation. Review every excerpt before confirming it.
+
 ## Research evaluation
 
 ```bash
@@ -116,5 +137,6 @@ Response-quality metrics from the base paper (FS, CAS, ICS, WRR) require an LLM 
 
 - This is a research and educational wellness prototype.
 - It does not replace professional medical evaluation.
+- Report excerpt classification is heuristic and can be incorrect; scanned PDFs are not processed.
+- The curated local benchmark is too small to establish clinical quality, user outcomes, or model performance.
 - Use synthetic demo data only.
-# EvoTwin

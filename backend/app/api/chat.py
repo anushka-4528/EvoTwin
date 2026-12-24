@@ -13,7 +13,7 @@ from app.schemas.chat import ChatFeedbackCreate, ChatMessageCreate, ChatResponse
 from app.services.accm import construct_context
 from app.services.ai_demo import demo_chat_response
 from app.services.ai_gemini import GeminiAPIError, generate_gemini_response
-from app.services.atee import evolve_twin
+from app.services.atee import classify_feedback, evolve_twin
 from app.services.memory_service import list_memories
 from app.services.rpe import build_responsible_prompt
 from app.services.semantic import ChromaSemanticScorer
@@ -207,5 +207,75 @@ async def submit_feedback(
         "correction": correction or None,
         "created_at": datetime.utcnow(),
     })
+
+    classification = classify_feedback(correction)
+    proposed = classification.get("pending_change")
+    if not proposed and classification.get("activity_changes"):
+        user = await db.users.find_one({"_id": _object_id(user_id, "User not found")})
+        for change in classification["activity_changes"]:
+            opposite = "avoided_activities" if change["category"] == "preferred_activities" else "preferred_activities"
+            if any(str(value).casefold() == change["activity"].casefold() for value in (user or {}).get(opposite, [])):
+                proposed = {
+                    "category": change["category"],
+                    "operation": "add",
+                    "value": change["activity"],
+                    "reason": "The proposed activity preference conflicts with an existing profile preference.",
+                    "confidence": 0.8,
+                }
+                classification["classification"] = "contradiction"
+                break
+
+    if proposed:
+        operation = proposed.get("operation", proposed.get("action", "add"))
+        event = {
+            "user_id": user_id,
+            "event_type": "evolution_proposed",
+            "status": "pending",
+            "category": proposed["category"],
+            "operation": operation,
+            "new_value": proposed["value"],
+            "reason": proposed.get("reason", "A sensitive or persistent profile change requires confirmation."),
+            "source": "chat_feedback",
+            "confidence": proposed.get("confidence", 0.8),
+            "created_at": datetime.utcnow(),
+            "confirmation_required": True,
+            "confirmation_received": False,
+        }
+        inserted = await db.twin_history.insert_one(event)
+        return {
+            "status": "recorded",
+            "feedback_id": str(feedback.inserted_id),
+            "classification": classification["classification"],
+            "applied_changes": [],
+            "pending_change": {
+                "id": str(inserted.inserted_id),
+                "category": proposed["category"],
+                "value": proposed["value"],
+            },
+            "memory_type": None,
+            "clarification_required": classification.get("clarification_required"),
+        }
+
+    if classification["classification"] == "general_feedback":
+        await db.twin_history.insert_one({
+            "user_id": user_id,
+            "event_type": "response_feedback",
+            "summary": f"Assistant response marked {payload.rating.replace('_', ' ')}.",
+            "created_at": datetime.utcnow(),
+        })
+        return {
+            "status": "recorded",
+            "feedback_id": str(feedback.inserted_id),
+            "classification": "general_feedback",
+            "applied_changes": [],
+            "pending_change": None,
+            "memory_type": None,
+        }
+
     result = await evolve_twin(db, user_id, payload.rating, correction, str(feedback.inserted_id), rated_message)
+    result["classification"] = classification["classification"]
+    result["pending_change"] = None
+    result["clarification_required"] = classification.get("clarification_required")
+    if classification["classification"] == "temporary_circumstance":
+        result["memory_type"] = "session"
     return {"status": "recorded", "feedback_id": str(feedback.inserted_id), **result}

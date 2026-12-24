@@ -271,3 +271,26 @@ def build_responsible_prompt(query: str, profile: ContextProfile) -> Responsible
         user_prompt=build_user_prompt(slots, grounding),
         grounding=grounding,
     )
+
+
+def build_rpe_prompt(query: str, context: list[dict[str, Any]]) -> str:
+    return (
+        "CONTEXT\n"
+        + json.dumps(context, ensure_ascii=False, indent=2)
+        + "\n\nUSER QUERY\n"
+        + query.strip()
+        + "\n\nReturn only the requested JSON object."
+    )
+
+
+def get_rpe_system_instructions() -> str:
+    return build_system_instruction(PromptSlots(
+        UQ="",
+        CP={},
+        J=JUSTIFICATION,
+        ROLE=ROLES["general"],
+        TONE=TONES["general"],
+        FILT=BASE_FILTERS,
+        FE=_few_shot_slot("general"),
+        domain="general",
+    ))

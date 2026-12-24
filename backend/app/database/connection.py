@@ -149,15 +149,11 @@ def get_database_client() -> Any:
             _default_client = InMemoryAsyncDatabase()
         return _default_client
 
-    try:
-        if _default_client is None or not hasattr(_default_client, "_store"):
-            _default_client = AsyncIOMotorClient(settings.mongo_uri, serverSelectionTimeoutMS=2000)
-            _default_client.admin.command("ping")
+    if _default_client is not None and not hasattr(_default_client, "_store"):
         return _default_client
-    except Exception:
-        logger.warning("MongoDB unreachable; using in-memory fallback database.")
-        _default_client = InMemoryAsyncDatabase()
-        return _default_client
+
+    _default_client = AsyncIOMotorClient(settings.mongo_uri, serverSelectionTimeoutMS=2000)
+    return _default_client
 
 
 def get_db() -> Any:
