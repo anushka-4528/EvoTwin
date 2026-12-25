@@ -26,7 +26,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Optional
 
 from app.services.accm import ContextProfile
 from app.services.knowledge_base import grounding_for
@@ -249,11 +249,21 @@ def build_user_prompt(slots: PromptSlots, grounding: list[dict[str, str]]) -> st
     )
 
 
-def build_responsible_prompt(query: str, profile: ContextProfile) -> ResponsiblePrompt:
+def build_responsible_prompt(query: str, profile: ContextProfile,
+                             grounding: Optional[list[dict[str, Any]]] = None) -> ResponsiblePrompt:
+    """Fill the RPE slots and compose the prompts.
+
+    ``grounding`` is the set of guideline passages retrieved for this question
+    (app.services.knowledge_retrieval). Without it, the curated topic lookup
+    is used.
+    """
     risk_flags = detect_red_flags(query)
     domain = _domain(profile.query_topics, risk_flags)
-    grounding_topics = set(profile.query_topics) | ({"symptom"} if risk_flags and "self-harm" not in risk_flags else set())
-    grounding = grounding_for(grounding_topics)
+    if grounding is None:
+        grounding_topics = set(profile.query_topics) | ({"symptom"} if risk_flags and "self-harm" not in risk_flags else set())
+        grounding = grounding_for(grounding_topics)
+    if "self-harm" in risk_flags:
+        grounding = []
     slots = PromptSlots(
         UQ=_uq_slot(query),
         CP=profile.to_prompt_dict(),

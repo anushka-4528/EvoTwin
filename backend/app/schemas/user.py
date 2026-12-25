@@ -54,6 +54,7 @@ class PasswordChange(BaseModel):
 
 
 class UserProfileUpdate(BaseModel):
+    research_consent: Optional[bool] = None
     full_name: Optional[str] = None
     age: Optional[int] = Field(default=None, ge=0, le=120)
     gender: Optional[str] = None
@@ -92,6 +93,8 @@ class UserOut(BaseModel):
     id: str
     email: str
     full_name: str
+    role: str = "user"
+    research_consent: bool = False
     age: Optional[int] = None
     gender: Optional[str] = None
     occupation: Optional[str] = None

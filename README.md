@@ -75,22 +75,43 @@ EvoHealthTwin extends the RHealthTwin framework (Responsible Prompt Engine, RPE)
    - CP is the ACCM context profile.
    - FILT adds constraints taken from the twin: avoided activities, allergens, diet and reported conditions. It also escalates red flags.
    - TONE follows communication preferences learned from feedback.
-   - Justification is grounded only in [knowledge_base.py](backend/app/services/knowledge_base.py).
+   - Justification is grounded in guideline passages retrieved by LlamaIndex ([knowledge_retrieval.py](backend/app/services/knowledge_retrieval.py)) from vetted documents in `backend/data/guidelines/` plus the curated entries in [knowledge_base.py](backend/app/services/knowledge_base.py). The model may cite nothing else.
 4. **LLM.** Gemini when `DEMO_MODE=false`, otherwise a template responder that applies the same slots.
-5. **ATEE** ([atee.py](backend/app/services/atee.py)). Turns feedback into twin updates:
-   - Semantic analysis.
+5. **ATEE** ([atee.py](backend/app/services/atee.py)). Turns feedback, and facts users state in chat ("I'm vegetarian"), into twin updates:
+   - Semantic analysis; questions and passing remarks are ignored.
    - Classification into Long-Term or Session Memory.
    - Importance scoring.
-   - Memory update: add, reinforce, replace or archive, with conflict resolution.
+   - Memory update: add, reinforce, replace or archive, with conflict resolution. Sensitive or persistent changes wait for the user's confirmation.
    - Rating-based reinforcement of the details the answer used.
+   - Recurring patterns ([pattern_service.py](backend/app/services/pattern_service.py)): a temporary state (tiredness, stress, headaches, poor sleep...) reported on 3 different days within 14 days (`PATTERN_MIN_DAYS`, `PATTERN_WINDOW_DAYS`) is proposed as a long-term pattern such as "Often reports feeling tired or exhausted". Several mentions on one day count once. Nothing is saved until the user confirms; after a decline, only later days count, so it is not asked again straight away. Patterns are treated as health data: encrypted, never written to ChromaDB, never weakened by ratings, recorded only with health consent and purged when it is withdrawn.
    - A twin version bump with an audit trail in `memory_updates`.
+
+Each answer also stores a support confidence score (`confidence_score`), its latency and the twin version it used.
 
 Traceability endpoints:
 
 - `GET /api/chat/messages/{id}/trace` returns the context selection and the exact prompt for an answer.
 - `GET /api/twin/evolution` returns the history of twin updates.
 
-Relevance scoring is lexical and topic-based by default. Set `SEMANTIC_BACKEND=chroma` to use ChromaDB embedding similarity instead. If ChromaDB is unavailable, it falls back to lexical scoring.
+Semantic retrieval (FR7): memories are embedded with all-MiniLM-L6-v2 into ChromaDB, and the ACCM uses their similarity to the question alongside topic and keyword relevance (`SEMANTIC_BACKEND=chroma`, the default). If ChromaDB is unavailable it falls back to lexical scoring. Sensitive health categories are never written to ChromaDB.
+
+## Security and privacy
+
+- **Encryption at rest.** Sensitive health fields (conditions, allergies, medications, measurements, women's health), memory contents, messages, prompts, feedback and report excerpts are encrypted with Fernet before they reach MongoDB ([encryption.py](backend/app/database/encryption.py)). Set `FIELD_ENCRYPTION_KEY` (generate one with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`) and keep it out of the database and source control; it is required when `ENVIRONMENT=production`. Encrypt data written before this existed with `python -m app.scripts.encrypt_existing`.
+- **Authentication and roles.** JWT bearer tokens; disabled accounts are rejected on every request. Roles: `user`, `admin`, `researcher`, `support`. Emails in `ADMIN_EMAILS` become administrators on sign-up or login, and administrators assign other roles.
+- **Rate limiting.** 10 requests/minute on login and registration, 120/minute elsewhere (`AUTH_RATE_LIMIT`, `DEFAULT_RATE_LIMIT`).
+- **Audit and monitoring.** Administrative, research and support actions go to `audit_log`; failed logins, Gemini errors and unhandled server errors go to `system_events` (no health data).
+- **HTTPS** is provided by the deployment (reverse proxy or cloud load balancer) in front of the API.
+
+## Roles and their pages
+
+| Role | Page | What it does |
+|---|---|---|
+| Administrator | `/admin` | Manage users, roles and disabled accounts; usage and performance report; data security and compliance checks; audit log. |
+| Researcher | `/research` | Personalization effectiveness (helpful rate by twin version and domain, ATEE actions); anonymized CSV/JSON export; context benchmark. |
+| Technical support | `/support` | Database, vector store, LLM and guideline-index status; system event log; retry pending vector syncs; rebuild the guideline index. |
+
+Research data includes only users who opted in (Settings, "Research participation"). Participants appear under keyed pseudonyms with age bands; no messages, health details or other free text are exported; breakdowns and exports need at least 5 participants; every export is audited.
 
 ## Run tests
 
@@ -98,13 +119,7 @@ Relevance scoring is lexical and topic-based by default. Set `SEMANTIC_BACKEND=c
 cd backend && pytest -q tests
 ```
 
-## Architecture
-
-- **Response Personalization Engine (RPE):** composes the user's question and selected profile, journal, memory, and conversation context into the structured response contract used by Gemini.
-- **Adaptive Context and Memory Management (ACCM):** filters irrelevant or expired context, ranks candidates, and structures the selected profile, journal, conversation, and memory facts. The normalized relevance score weights topic match (30%), semantic similarity (20%), importance (15%), confidence (15%), freshness (10%), and source reliability (10%).
-- **Hierarchical memory:** long-term profile preferences are separate from expiring session memories. MongoDB stores the source-of-truth records; ChromaDB supplies optional semantic retrieval. User-approved profile edits synchronize the relevant active memories.
-- **Adaptive Twin Evolution Engine (ATEE):** classifies feedback into profile corrections, temporary circumstances, sensitive or persistent proposals, contradictions, and general feedback. Sensitive or persistent proposals require confirmation before they change the profile.
-- **Research evaluation:** a deterministic local benchmark measures retrieval precision/recall and ATEE classification/layer accuracy on a small curated fixture. It does not call Gemini or measure generated-answer quality.
+Tests are offline: `tests/conftest.py` forces demo mode and blanks the Gemini key even if `.env` has a real one.
 
 ## Medical report review
 
@@ -119,13 +134,23 @@ Extraction is heuristic and is not medical interpretation. Review every excerpt 
 
 ## Research evaluation
 
+Three evaluations, from cheapest to most complete:
+
+1. **Local retrieval benchmark** (deterministic, no API calls): `cd backend && python -m app.scripts.run_evaluation`. Retrieval precision/recall and ATEE classification accuracy on a small curated fixture; shown at `GET /api/research/evaluation`.
+2. **Context construction benchmark** (deterministic, no API calls): ACCM vs. RHealthTwin-style query-only context vs. a full-profile dump on labelled scenarios; `GET /api/research/context-evaluation` (researchers).
+3. **Live comparison with RHealthTwin** ([run_comparison.py](backend/app/evaluation/run_comparison.py)), which calls Gemini:
+
 ```bash
-cd backend && python -m app.scripts.run_evaluation
+cd backend
+python -m app.evaluation.run_comparison --dry-run                 # planned API calls, no spending
+python -m app.evaluation.run_comparison --per-dataset 15 --run-name pilot
+python -m app.evaluation.run_comparison --per-dataset 200 --run-name full   # roughly RHealthTwin's 15% scale
 ```
 
-This compares context construction on labelled synthetic scenarios across three setups: RHealthTwin-style query-only context, a naive full-profile dump, and the ACCM. It reports precision, recall, irrelevant-inclusion rate, safety recall, leakage of stale or contradicted data, constraint coverage and context size. The results are deterministic.
+- **Single-turn benchmark** on RHealthTwin's datasets (MentalChat16K, MTS-Dialog, NutriBench v2, SensorQA, downloaded automatically) with patient- and provider-side prompts. Configurations: zero-shot, few-shot, system instruction, RHealthTwin (Algorithms 1-2 re-implemented from the paper) and EvoHealthTwin. Metrics: BLEU, ROUGE-L, BERTScore, and FS, CAS, ICS, WRR from a blind LLM judge (Gemini 2.5 Pro by default).
+- **Multi-session benchmark**: eight personas over 3-5 simulated days who state facts, mention temporary states and give feedback; later probes check that facts are respected, style feedback is followed, temporary states do not leak, a recurring state becomes a pattern that is used (Nina: tired on 3 of 5 days) and a state seen only twice does not (Omar: headaches on 2 of 4 days). The final twin is also checked for the expected pattern. Configurations: RHealthTwin (with Algorithm 3 template updates persisting), EvoHealthTwin, and ablations without the ATEE and without the ACCM.
 
-Response-quality metrics from the base paper (FS, CAS, ICS, WRR) require an LLM run and an LLM judge. They are not computed here.
+All calls are cached in `backend/data/benchmarks/cache.sqlite`, so runs resume after interruption and repeats are free. Results, with 95% bootstrap confidence intervals, are written to `backend/data/benchmarks/results/<run-name>/` (`report.md`, `summary.json`, `results.jsonl`). Method notes and limitations are at the end of each report.
 
 ## URLs
 

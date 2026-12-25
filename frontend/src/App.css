@@ -2736,3 +2736,22 @@
     transition-duration: 0.01ms;
   }
 }
+
+/* Admin, research and support pages */
+.role-page .table-wrap { overflow-x: auto; }
+.data-table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+.data-table th, .data-table td { padding: 8px 10px; border-bottom: 1px solid rgba(148, 163, 184, 0.25); text-align: left; }
+.data-table th { color: #475569; font-weight: 600; }
+.kv-list { display: grid; gap: 4px; margin: 0; font-size: 0.86rem; }
+.kv-row { display: grid; grid-template-columns: minmax(140px, 40%) 1fr; gap: 10px; }
+.kv-row dt, .kv-group > dt { color: #475569; text-transform: capitalize; }
+.kv-row dd { margin: 0; color: #0f172a; word-break: break-word; }
+.kv-group > dt { font-weight: 600; margin-top: 6px; }
+.kv-group > dd { margin: 4px 0 0 12px; }
+.event-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; font-size: 0.84rem; }
+.event-list time { color: #64748b; }
+.event-list small { color: #64748b; }
+.event-error strong { color: #b91c1c; }
+.event-warning strong { color: #b45309; }
+.consent-toggle { display: flex; align-items: center; gap: 8px; font-size: 0.9rem; color: #334155; }
+.confidence-pill { display: inline-block; padding: 2px 8px; border-radius: 999px; background: #e0f2fe; color: #075985; font-size: 0.76rem; font-weight: 600; }

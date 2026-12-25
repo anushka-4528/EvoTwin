@@ -48,3 +48,5 @@ class ChatResponse(BaseModel):
     context_used: List[Dict[str, Any]] = []
     context_profile: Dict[str, Any] = {}
     prompt_slots: Dict[str, Any] = {}
+    confidence_score: Optional[float] = None
+    memory_evolution: Optional[Dict[str, Any]] = None

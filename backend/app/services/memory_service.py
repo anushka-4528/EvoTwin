@@ -190,6 +190,8 @@ async def reconcile_vector_index(db: Any, user_id: str) -> None:
 
 
 async def delete_memory_categories(db: Any, user_id: str, categories: set[str]) -> None:
+    if "health_pattern" in categories:
+        await db.state_observations.delete_many({"user_id": user_id})
     async for memory in db.memories.find({"user_id": user_id}):
         if memory.get("category") not in categories:
             continue
@@ -275,6 +277,11 @@ async def create_memory(user_id: str, payload: Dict[str, Any]) -> Dict[str, Any]
         "version_after": version_after,
         "summary": "A note for today was saved." if memory_type == "session" else "A preference was saved for future suggestions.",
     })
+    if memory_type == "session":
+        # Notes about how the user feels count towards recurring-pattern detection.
+        from app.services.pattern_service import observe_states  # noqa: PLC0415 - avoids an import cycle
+
+        stored["pattern_proposal"] = await observe_states(db, user_id, content, "note")
     return stored
 
 

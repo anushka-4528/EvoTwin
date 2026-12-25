@@ -8,6 +8,11 @@ from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
+# Health details are encrypted at rest in MongoDB. ChromaDB must hold document
+# text to embed it, so these categories are never indexed; the ACCM includes
+# them through its safety-topic rules instead.
+SENSITIVE_CATEGORIES = {"health_condition", "health_history", "allergy", "medication", "health_measurement", "women_health", "health_pattern"}
+
 
 class VectorMemoryService:
     def __init__(self) -> None:
@@ -28,13 +33,15 @@ class VectorMemoryService:
             if self._client is not None:
                 return self._client
             import chromadb
+            from chromadb.config import Settings as ChromaSettings
 
             settings = get_settings()
+            chroma_settings = ChromaSettings(anonymized_telemetry=False)
             try:
                 if settings.chroma_host.lower() in {"embedded", "persistent"}:
-                    self._client = chromadb.PersistentClient(path=settings.chroma_persist_directory)
+                    self._client = chromadb.PersistentClient(path=settings.chroma_persist_directory, settings=chroma_settings)
                 else:
-                    self._client = chromadb.HttpClient(host=settings.chroma_host, port=settings.chroma_port)
+                    self._client = chromadb.HttpClient(host=settings.chroma_host, port=settings.chroma_port, settings=chroma_settings)
                     self._client.heartbeat()
                 return self._client
             except Exception as exc:
@@ -91,6 +98,10 @@ class VectorMemoryService:
         content = str(memory.get("content") or "").strip()
         if collection is None or not memory_id or not user_id or not content:
             return False
+        if str(memory.get("category") or "") in SENSITIVE_CATEGORIES:
+            # Nothing to index; remove any copy indexed before this rule existed.
+            self.delete_memory(memory_id)
+            return True
         embedding_function = self._get_embedding_function()
         if embedding_function is None:
             return False

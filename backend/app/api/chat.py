@@ -1,5 +1,6 @@
 from datetime import datetime
 import logging
+import time
 from typing import Any, Dict, Optional
 
 from bson import ObjectId
@@ -13,10 +14,12 @@ from app.schemas.chat import ChatFeedbackCreate, ChatMessageCreate, ChatResponse
 from app.services.accm import construct_context
 from app.services.ai_demo import demo_chat_response
 from app.services.ai_gemini import GeminiAPIError, generate_gemini_response
-from app.services.atee import classify_feedback, evolve_twin
-from app.services.memory_service import list_memories
-from app.services.rpe import build_responsible_prompt
-from app.services.semantic import ChromaSemanticScorer
+from app.services.atee import classify_feedback, evolve_twin, learnable_statements
+from app.services.audit import record_system_event
+from app.services.memory_service import list_memories, run_vector_operation
+from app.services.knowledge_retrieval import retrieve_guidelines
+from app.services.rpe import build_responsible_prompt, detect_red_flags
+from app.services.vector_service import vector_memory_service
 
 router = APIRouter(prefix="/chat", tags=["chat"])
 logger = logging.getLogger(__name__)
@@ -31,11 +34,110 @@ def _object_id(value: str, detail: str = "Session not found") -> ObjectId:
         raise HTTPException(status_code=404, detail=detail) from exc
 
 
-def _semantic_scorer() -> Optional[ChromaSemanticScorer]:
-    settings = get_settings()
-    if settings.semantic_backend.lower() == "chroma":
-        return ChromaSemanticScorer(settings.chroma_persist_directory)
-    return None
+def response_confidence(profile: Any, prompt: Any, live_model: bool) -> float:
+    """Confidence that the answer is well supported (stored as responses.confidence_score).
+
+    This measures support, not medical certainty: how much relevant twin
+    context and guideline grounding the answer could draw on.
+      0.40 base
+    + 0.25 x min(1, relevant twin items / 3)
+    + 0.15 if guideline grounding was provided
+    + 0.20 if a live model answered (the offline guide is template-based)
+    Answers to urgent warning signs are capped at 0.40, because the right
+    action is professional care rather than the assistant's advice.
+    """
+    support = min(1.0, len(profile.selected) / 3)
+    score = 0.40 + 0.25 * support + (0.15 if prompt.grounding else 0.0) + (0.20 if live_model else 0.0)
+    if prompt.slots.risk_flags:
+        score = min(score, 0.40)
+    return round(min(1.0, score), 2)
+
+
+async def _semantic_hits(user_id: str, query: str) -> Optional[list[dict[str, Any]]]:
+    """FR7: embedding similarity between the query and the user's memories in ChromaDB.
+
+    Returns None when semantic retrieval is off or unavailable, so the ACCM
+    falls back to lexical/topic relevance.
+    """
+    if get_settings().semantic_backend.lower() != "chroma":
+        return None
+    hits = await run_vector_operation(vector_memory_service.semantic_search, user_id, query, 25)
+    return hits or None
+
+
+async def process_user_statement(db: Any, user_id: str, correction: str, rating: str, feedback_id: str,
+                                 rated_message: Optional[dict[str, Any]], source: str = "chat_feedback") -> dict[str, Any]:
+    """Route a user statement through the ATEE.
+
+    Sensitive or persistent profile changes become pending changes the user
+    must confirm; everything else evolves the twin directly.
+    """
+    classification = classify_feedback(correction)
+    proposed = classification.get("pending_change")
+    if not proposed and classification.get("activity_changes"):
+        user = await db.users.find_one({"_id": _object_id(user_id, "User not found")})
+        for change in classification["activity_changes"]:
+            opposite = "avoided_activities" if change["category"] == "preferred_activities" else "preferred_activities"
+            if any(str(value).casefold() == change["activity"].casefold() for value in (user or {}).get(opposite, [])):
+                proposed = {
+                    "category": change["category"],
+                    "operation": "add",
+                    "value": change["activity"],
+                    "reason": "The proposed activity preference conflicts with an existing profile preference.",
+                    "confidence": 0.8,
+                }
+                classification["classification"] = "contradiction"
+                break
+
+    if proposed:
+        operation = proposed.get("operation", proposed.get("action", "add"))
+        event = {
+            "user_id": user_id,
+            "event_type": "evolution_proposed",
+            "status": "pending",
+            "category": proposed["category"],
+            "operation": operation,
+            "new_value": proposed["value"],
+            "reason": proposed.get("reason", "A sensitive or persistent profile change requires confirmation."),
+            "source": source,
+            "confidence": proposed.get("confidence", 0.8),
+            "created_at": datetime.utcnow(),
+            "confirmation_required": True,
+            "confirmation_received": False,
+        }
+        inserted = await db.twin_history.insert_one(event)
+        return {
+            "classification": classification["classification"],
+            "applied_changes": [],
+            "pending_change": {
+                "id": str(inserted.inserted_id),
+                "category": proposed["category"],
+                "value": proposed["value"],
+            },
+            "memory_type": None,
+            "clarification_required": classification.get("clarification_required"),
+        }
+
+    if classification["classification"] == "general_feedback":
+        # No new facts to learn, but the rating still reinforces or weakens the
+        # memories the rated answer relied on (ATEE step 8.6).
+        result = await evolve_twin(db, user_id, rating, "", feedback_id, rated_message)
+        return {
+            **result,
+            "classification": "general_feedback",
+            "applied_changes": [],
+            "pending_change": None,
+            "memory_type": None,
+        }
+
+    result = await evolve_twin(db, user_id, rating, correction, feedback_id, rated_message)
+    result["classification"] = classification["classification"]
+    # A recurring temporary state becomes a pattern proposal the user must confirm.
+    result["pending_change"] = result.get("pattern_proposal")
+    result["clarification_required"] = classification.get("clarification_required")
+    if classification["classification"] == "temporary_circumstance":
+        result["memory_type"] = "session"
+    return result
 
 
 @router.get("/sessions", response_model=list[ChatSessionOut])
@@ -97,6 +199,7 @@ async def send_message(session_id: str, payload: ChatMessageCreate, current_user
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
+    started = time.perf_counter()
     # 1. Load the hierarchical digital twin.
     latest_log = None
     async for log in db.health_logs.find({"user_id": user_id}).sort("date", -1):
@@ -119,11 +222,13 @@ async def send_message(session_id: str, payload: ChatMessageCreate, current_user
         await list_memories(user_id, "long_term"),
         await list_memories(user_id, "session"),
         conversation,
-        semantic_scorer=_semantic_scorer(),
+        semantic_hits=await _semantic_hits(user_id, payload.content),
         user_id=user_id,
     )
     # 3. RPE: build the responsible system instruction and user prompt.
-    prompt = build_responsible_prompt(payload.content, profile)
+    urgent = bool(detect_red_flags(payload.content)) and "self-harm" not in detect_red_flags(payload.content)
+    grounding = await run_vector_operation(retrieve_guidelines, payload.content, set(profile.query_topics), urgent)
+    prompt = build_responsible_prompt(payload.content, profile, grounding)
 
     # 4. Generate the answer.
     settings = get_settings()
@@ -135,10 +240,15 @@ async def send_message(session_id: str, payload: ChatMessageCreate, current_user
             response = await generate_gemini_response(prompt, history)
         except GeminiAPIError as exc:
             logger.warning("Gemini chat request failed: %s", exc)
+            await record_system_event("error", "gemini", str(exc), {"model": settings.gemini_model})
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     context_used = profile.context_used()
     context_summary = profile.summary()
+    confidence = response_confidence(profile, prompt, live_model=not settings.demo_mode)
+    latency_ms = round((time.perf_counter() - started) * 1000)
+    twin = await db.digital_twins.find_one({"user_id": user_id})
+    twin_version = (twin or {}).get("version", 1)
     now = datetime.utcnow()
     await db.messages.insert_one({
         "user_id": user_id, "session_id": session_id, "role": "user", "content": payload.content,
@@ -150,6 +260,9 @@ async def send_message(session_id: str, payload: ChatMessageCreate, current_user
         "created_at": assistant_created_at, "evidence": response["evidence_sources"], "context_used": context_used,
         "context_profile": context_summary, "prompt_slots": prompt.public_slots(), "rpe_trace": prompt.trace(),
         "model": "demo" if settings.demo_mode else settings.gemini_model,
+        "model_version": response.get("model_version"),  # the model Google actually served
+        "confidence_score": confidence, "latency_ms": latency_ms, "twin_version": twin_version,
+        "domain": prompt.slots.domain, "risk_flags": prompt.slots.risk_flags,
     })
     message_id = str(assistant_result.inserted_id)
     await db.context_profiles.insert_one({
@@ -157,6 +270,13 @@ async def send_message(session_id: str, payload: ChatMessageCreate, current_user
         **context_summary, "created_at": assistant_created_at,
     })
     await db.chat_sessions.update_one({"_id": session_object_id, "user_id": user_id}, {"$set": {"updated_at": datetime.utcnow()}})
+
+    # 5. ATEE: learn persistent facts or explicit temporary states the user stated in this message.
+    memory_evolution = None
+    statements = learnable_statements(payload.content)
+    if statements:
+        memory_evolution = await process_user_statement(db, user_id, statements, "neutral", f"message:{message_id}", None,
+                                                        source="chat_message")
 
     return ChatResponse(
         message={"id": message_id, "role": "assistant", "content": response["response_text"], "created_at": assistant_created_at,
@@ -172,6 +292,8 @@ async def send_message(session_id: str, payload: ChatMessageCreate, current_user
         context_used=context_used,
         context_profile=context_summary,
         prompt_slots=prompt.public_slots(),
+        confidence_score=confidence,
+        memory_evolution=memory_evolution,
     )
 
 
@@ -205,77 +327,10 @@ async def submit_feedback(
         "response_id": str(rated_message["_id"]) if rated_message else None,
         "rating": payload.rating,
         "correction": correction or None,
+        "domain": (rated_message or {}).get("domain"),
+        "twin_version": (rated_message or {}).get("twin_version"),
         "created_at": datetime.utcnow(),
     })
 
-    classification = classify_feedback(correction)
-    proposed = classification.get("pending_change")
-    if not proposed and classification.get("activity_changes"):
-        user = await db.users.find_one({"_id": _object_id(user_id, "User not found")})
-        for change in classification["activity_changes"]:
-            opposite = "avoided_activities" if change["category"] == "preferred_activities" else "preferred_activities"
-            if any(str(value).casefold() == change["activity"].casefold() for value in (user or {}).get(opposite, [])):
-                proposed = {
-                    "category": change["category"],
-                    "operation": "add",
-                    "value": change["activity"],
-                    "reason": "The proposed activity preference conflicts with an existing profile preference.",
-                    "confidence": 0.8,
-                }
-                classification["classification"] = "contradiction"
-                break
-
-    if proposed:
-        operation = proposed.get("operation", proposed.get("action", "add"))
-        event = {
-            "user_id": user_id,
-            "event_type": "evolution_proposed",
-            "status": "pending",
-            "category": proposed["category"],
-            "operation": operation,
-            "new_value": proposed["value"],
-            "reason": proposed.get("reason", "A sensitive or persistent profile change requires confirmation."),
-            "source": "chat_feedback",
-            "confidence": proposed.get("confidence", 0.8),
-            "created_at": datetime.utcnow(),
-            "confirmation_required": True,
-            "confirmation_received": False,
-        }
-        inserted = await db.twin_history.insert_one(event)
-        return {
-            "status": "recorded",
-            "feedback_id": str(feedback.inserted_id),
-            "classification": classification["classification"],
-            "applied_changes": [],
-            "pending_change": {
-                "id": str(inserted.inserted_id),
-                "category": proposed["category"],
-                "value": proposed["value"],
-            },
-            "memory_type": None,
-            "clarification_required": classification.get("clarification_required"),
-        }
-
-    if classification["classification"] == "general_feedback":
-        await db.twin_history.insert_one({
-            "user_id": user_id,
-            "event_type": "response_feedback",
-            "summary": f"Assistant response marked {payload.rating.replace('_', ' ')}.",
-            "created_at": datetime.utcnow(),
-        })
-        return {
-            "status": "recorded",
-            "feedback_id": str(feedback.inserted_id),
-            "classification": "general_feedback",
-            "applied_changes": [],
-            "pending_change": None,
-            "memory_type": None,
-        }
-
-    result = await evolve_twin(db, user_id, payload.rating, correction, str(feedback.inserted_id), rated_message)
-    result["classification"] = classification["classification"]
-    result["pending_change"] = None
-    result["clarification_required"] = classification.get("clarification_required")
-    if classification["classification"] == "temporary_circumstance":
-        result["memory_type"] = "session"
+    result = await process_user_statement(db, user_id, correction, payload.rating, str(feedback.inserted_id), rated_message)
     return {"status": "recorded", "feedback_id": str(feedback.inserted_id), **result}

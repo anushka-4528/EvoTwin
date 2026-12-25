@@ -1,3 +1,4 @@
+import copy
 import logging
 import os
 from collections import defaultdict
@@ -34,7 +35,8 @@ class InMemoryCursor:
 
     async def __anext__(self):
         try:
-            return next(self._iterator)
+            # Return a copy, as MongoDB does, so callers cannot mutate stored documents.
+            return copy.deepcopy(next(self._iterator))
         except StopIteration:
             raise StopAsyncIteration
 
@@ -51,7 +53,7 @@ class AsyncInMemoryCollection:
         query = query or {}
         for doc in self._documents():
             if all(doc.get(key) == value for key, value in query.items()):
-                return doc
+                return copy.deepcopy(doc)
         return None
 
     async def insert_one(self, document: dict[str, Any]):
@@ -156,9 +158,17 @@ def get_database_client() -> Any:
     return _default_client
 
 
-def get_db() -> Any:
+def get_raw_db() -> Any:
+    """The database without field encryption (migrations and diagnostics only)."""
     client = get_database_client()
     settings = get_settings()
     if hasattr(client, "_store"):
         return InMemoryDatabase(settings.mongo_db_name, client._store)
     return client[settings.mongo_db_name]
+
+
+def get_db() -> Any:
+    """The application database; sensitive fields are encrypted at rest transparently."""
+    from app.database.encryption import EncryptedDatabase
+
+    return EncryptedDatabase(get_raw_db())

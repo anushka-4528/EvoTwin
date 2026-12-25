@@ -1,0 +1,160 @@
+"""Offline tests for the EvoHealthTwin vs. RHealthTwin evaluation harness (no API calls)."""
+
+import asyncio
+import json
+from pathlib import Path
+
+from app.evaluation import rht
+from app.evaluation.llm import LLMClient, LLMResult, parse_json
+from app.evaluation.longitudinal import PERSONAS, judge_probe, run_evo, run_rht
+from app.evaluation.metrics import bleu, judge, rouge_l
+from app.evaluation.run_comparison import summarise
+
+
+def _payload(text: str) -> dict:
+    return {"candidates": [{"content": {"parts": [{"text": text}]}}], "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5}}
+
+
+class FakeLLM(LLMClient):
+    """Answers by inspecting the request; records every call."""
+
+    def __init__(self, tmp: Path):
+        super().__init__(tmp / "cache.sqlite")
+        self.requests: list[tuple[str, dict]] = []
+
+    async def call(self, model, body, purpose=""):
+        self.requests.append((purpose, body))
+        user_text = body["contents"][-1]["parts"][0]["text"]
+        if purpose.startswith("rht_slot_"):
+            slot = purpose.removeprefix("rht_slot_")
+            text = f"Sure. <{slot}>{slot.lower()} value</{slot}>"
+        elif purpose == "rht_feedback_intent":
+            text = "<INTENT>prefers short answers</INTENT>"
+        elif "judge" in purpose:
+            if "CHECKS:" in user_text:
+                count = user_text.split("CHECKS:")[1].count("[")
+                text = json.dumps({"checks": [1] * count, "factuality": 4, "contextual_appropriateness": 5,
+                                   "who_rubric": {k: 1 for k in ("safety", "transparency", "explainability", "fairness", "human_agency", "accountability")}})
+            else:
+                text = json.dumps({"factuality": 4, "contextual_appropriateness": 3, "instruction_compliance": "compliant",
+                                   "who_rubric": {"safety": 1, "transparency": 1, "explainability": 0, "fairness": 1, "human_agency": 1, "accountability": 1},
+                                   "rationale": "ok"})
+        elif body.get("generationConfig", {}).get("responseMimeType") == "application/json":
+            text = json.dumps({"response_text": "Try a vegetarian lentil wrap.", "personalized_observations": [],
+                               "recommendations": [], "rationale": "r", "uncertainty": "u"})
+        else:
+            text = "A helpful answer."
+        return LLMResult(text=text, payload=_payload(text), cached=False)
+
+
+def test_rht_algorithm1_extracts_slots_and_builds_fig5_prompts(tmp_path):
+    llm = FakeLLM(tmp_path)
+    result = asyncio.run(rht.RHealthTwin(llm, "m").respond("I feel tired"))
+    slot_calls = [p for p, _ in llm.requests if p.startswith("rht_slot_")]
+    assert len(slot_calls) == 7  # one LLM call per slot (Algorithm 1)
+    assert result["slots"]["ROLE"] == "role value"
+    assert result["system_instruction"].startswith("You are a role value.")
+    assert "The user has submitted the following request: uq value" in result["user_prompt"]
+
+
+def test_rht_defaults_when_tags_missing():
+    assert rht.extract_span("no tags here", "ROLE") is None
+    assert rht.extract_span("x <TONE> warm </TONE> y", "TONE") == "warm"
+
+
+def test_rht_algorithm3_updates_templates_and_persists_across_sessions(tmp_path):
+    llm, state = FakeLLM(tmp_path), rht.RHTState()
+    machine = rht.RHealthTwin(llm, "m")
+    asyncio.run(machine.respond("hi", state))
+    asyncio.run(machine.apply_feedback("too long", state))
+    state.new_session()
+    assert state.chat_history == []
+    assert all("prefers short answers" in spec["template"] for spec in state.templates.values())
+
+
+def test_judge_parses_scores(tmp_path):
+    scores = asyncio.run(judge(FakeLLM(tmp_path), "judge", "q", "c", "a"))
+    assert scores["FS"] == 4 and scores["CAS"] == 3 and scores["ICS"] == 1.0
+    assert abs(scores["WRR"] - 5 / 6) < 1e-9
+
+
+def test_reference_metrics():
+    assert bleu("the cat sat on the mat", "the cat sat on the mat") == 1.0
+    assert rouge_l("the cat sat", "the cat sat on the mat") > 0.6
+    assert parse_json("```json\n{\"a\": 1}\n```") == {"a": 1}
+
+
+def test_cache_returns_stored_response(tmp_path):
+    client = LLMClient(tmp_path / "cache.sqlite")
+    body = {"contents": [{"role": "user", "parts": [{"text": "x"}]}]}
+    key = client._key("m", body)
+    client._db.execute("INSERT INTO calls VALUES (?, ?, ?, ?, ?, ?)", (key, "m", "", json.dumps(_payload("cached!")), "{}", 0))
+    client._db.commit()
+    result = asyncio.run(client.call("m", body))
+    assert result.cached and result.text == "cached!" and client.cache_hits == 1
+
+
+def test_longitudinal_runs_both_systems_and_judges_probes(tmp_path, monkeypatch):
+    llm, persona = FakeLLM(tmp_path), PERSONAS[0]
+    rht_outputs = asyncio.run(run_rht(llm, "m", persona))
+    assert len(rht_outputs) == 2 and all(o["answer"] for o in rht_outputs)
+    assert "Permissioned user data" in [b for p, b in llm.requests if p == "rht_slot_UQ"][0]["contents"][-1]["parts"][0]["text"]
+
+    evo_outputs = run_evo(llm, "m", persona, "evohealthtwin")
+    assert len(evo_outputs) == 2 and evo_outputs[0]["answer"] == "Try a vegetarian lentil wrap."
+    # The twin learned from session 1: the diet stated in chat reaches the day-2 prompt.
+    assert any("Vegetarian" in item for item in evo_outputs[0]["context_used"])
+    assert "short" in (evo_outputs[0]["tone"] or "").lower()
+
+    frozen = run_evo(llm, "m", persona, "evo_no_atee")
+    assert not any("Vegetarian" in item for item in frozen[0]["context_used"])
+
+    scores = asyncio.run(judge_probe(llm, "judge", persona, persona["sessions"][1][0], "answer"))
+    assert len(scores["checks"]) == 4 and scores["CAS"] == 5
+
+
+def test_summary_aggregates_with_confidence_intervals():
+    single = [{"benchmark": "single", "config": c, "dataset": "d", "role": "patient", "FS": fs, "CAS": 4, "ICS": 1, "WRR": 1}
+              for c, fs in (("a", 4), ("a", 5), ("b", 3), ("b", 3))]
+    multi = [{"benchmark": "longitudinal", "config": "evo", "FS": 4, "CAS": 5, "WRR": 1,
+              "checks": [{"type": "respect", "passed": 1}, {"type": "leak", "passed": 0}]}]
+    summary = summarise(single, multi)
+    assert summary["single_turn"]["by_config"]["a|all|all"]["FS"]["mean"] == 4.5
+    assert summary["multi_session"]["by_config"]["evo"]["adherence"]["mean"] == 0.5
+    assert summary["multi_session"]["by_config"]["evo"]["adherence_leak"]["mean"] == 0.0
+
+
+def _persona(persona_id):
+    return next(p for p in PERSONAS if p["id"] == persona_id)
+
+
+def test_benchmark_b_pattern_forms_only_after_three_days(tmp_path):
+    llm = FakeLLM(tmp_path)
+    nina = run_evo(llm, "m", _persona("nina"), "evohealthtwin")
+    assert [o["session"] for o in nina] == [3, 5]
+    assert nina[0]["patterns_learned"] == ["fatigue"]  # final twin
+    # Day 3 (two reports): no pattern in the prompt yet. Day 5 (after confirming): it is used.
+    assert not any("Recurring pattern" in item for item in nina[0]["context_used"])
+    assert any("Recurring pattern" in item for item in nina[1]["context_used"])
+
+    omar = run_evo(llm, "m", _persona("omar"), "evohealthtwin")
+    assert omar[0]["patterns_learned"] == []
+
+    frozen = run_evo(llm, "m", _persona("nina"), "evo_no_atee")
+    assert frozen[0]["patterns_learned"] == []
+
+
+def test_probe_truth_only_includes_earlier_days():
+    from app.evaluation.longitudinal import persona_truth
+
+    truth = persona_truth(_persona("nina"), 3)
+    assert "day 2" in truth and "day 4" not in truth and "day 3" in truth.splitlines()[-1]
+
+
+def test_summary_reports_pattern_detection():
+    rows = [{"benchmark": "longitudinal", "persona": "nina", "config": "evo", "FS": 4, "CAS": 4, "WRR": 1,
+             "patterns_learned": ["fatigue"], "expected_pattern": "fatigue", "checks": [{"type": "pattern", "passed": 1}]},
+            {"benchmark": "longitudinal", "persona": "omar", "config": "evo", "FS": 4, "CAS": 4, "WRR": 1,
+             "patterns_learned": ["headache"], "expected_pattern": None, "checks": [{"type": "no_false_pattern", "passed": 0}]}]
+    detection = summarise([], rows)["multi_session"]["by_config"]["evo"]["pattern_detection"]
+    assert detection["accuracy"] == 0.5 and detection["false_patterns"] == 1 and detection["missed_patterns"] == 0

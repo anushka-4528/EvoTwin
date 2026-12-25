@@ -26,6 +26,7 @@ from bson.errors import InvalidId
 from fastapi import HTTPException
 
 from app.services.memory_service import create_memory, sync_vector_index_entry
+from app.services.pattern_service import PATTERN_CATEGORY, observe_states, resolve_pattern, state_keys
 from app.services.semantic import detect_topics
 
 TEMPORAL_CUES = re.compile(r"\b(today|tonight|right now|this (?:morning|afternoon|evening|week)|currently|at the moment|yesterday|lately|these days)\b", re.I)
@@ -72,7 +73,7 @@ KINDS: dict[str, tuple[str, str, float, Optional[str]]] = {
 OPPOSITE = {"preferred_activities": "avoided_activities", "avoided_activities": "preferred_activities",
             "preference": "dislike", "dislike": "preference"}
 PROFILE_OPPOSITE = {"preferred_activities": "avoided_activities", "avoided_activities": "preferred_activities"}
-SAFETY_CATEGORIES = {"allergy", "health_condition", "medication", "women_health", "health_measurement"}
+SAFETY_CATEGORIES = {"allergy", "health_condition", "medication", "women_health", "health_measurement", "health_pattern"}
 HEALTH_CATEGORIES = {"allergy"}
 SESSION_TTL = timedelta(hours=24)
 
@@ -188,6 +189,28 @@ def classify_and_score(signals: list[FeedbackSignal], rating: str) -> list[Feedb
             importance += 0.05
         signal.importance = round(min(1.0, importance), 2)
     return signals
+
+
+QUESTION_START = re.compile(r"^(?:what|how|should|can|could|would|is|are|do|does|did|why|when|where|which|any|will|may)\b", re.I)
+
+
+def learnable_statements(message: str) -> str:
+    """Statements in a chat message that the twin should learn from.
+
+    Questions ("what should I eat today?") and remarks with no extractable
+    fact are dropped, so ordinary questions never become memories. A
+    temporary state is kept only when it is stated explicitly ("I'm tired").
+    """
+    kept: list[str] = []
+    for raw in re.split(r"(?<=[.!?;\n])\s+", message.strip()):
+        for clause in re.split(r",\s*", raw) if raw.rstrip().endswith("?") else _clauses(raw):
+            clause = clause.strip(" ?")
+            if QUESTION_START.match(clause):
+                continue
+            signals = analyse_feedback(clause)
+            if any(sig.kind != "note" and (sig.kind != "state" or STATE.search(clause) or state_keys(clause)) for sig in signals):
+                kept.append(clause)
+    return ". ".join(kept)
 
 
 def classify_feedback(text: str) -> dict[str, Any]:
@@ -317,6 +340,9 @@ async def resolve_evolution_change(
     })
     if not event:
         raise HTTPException(status_code=404, detail="Proposed change not found")
+
+    if event.get("category") == PATTERN_CATEGORY:
+        return await resolve_pattern(db, user_id, event, confirmed)
 
     now = datetime.utcnow()
     if not confirmed:
@@ -574,9 +600,14 @@ async def evolve_twin(db: Any, user_id: str, rating: str, correction: str, feedb
     memories = await _active_memories(db, user_id)
     profile_updates: dict[str, list[str]] = {}
     applied: list[dict[str, Any]] = []
+    pattern_proposal = None
     for signal in signals:
         for change in await _apply_signal(db, user, signal, memories, profile_updates, context):
             applied.append({**asdict(signal), **change, "activity": signal.value})
+        if signal.memory_type == "session":
+            # A temporary state seen on enough different days becomes a pattern proposal.
+            proposal = await observe_states(db, user_id, signal.clause, "feedback" if rating != "neutral" else "chat", user)
+            pattern_proposal = pattern_proposal or proposal
 
     if profile_updates:
         await db.users.update_one({"_id": user_object_id}, {"$set": {**profile_updates, "updated_at": now}})
@@ -605,4 +636,5 @@ async def evolve_twin(db: Any, user_id: str, rating: str, correction: str, feedb
         "twin_version": version,
         "summary": summary,
         "reinforced_memories": adjusted,
+        "pattern_proposal": pattern_proposal,
     }

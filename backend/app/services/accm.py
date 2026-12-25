@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterable, Optional
 
-from app.services.semantic import ChromaSemanticScorer, detect_topics, lexical_similarity, stable_id
+from app.services.semantic import detect_topics, lexical_similarity, stable_id
 
 ALL_TOPICS = "*"
 
@@ -48,6 +48,10 @@ WEIGHTS = {"relevance": 0.55, "importance": 0.20, "confidence": 0.15, "recency":
 RELEVANCE_GATE = 0.60
 SCORE_THRESHOLD = 0.55
 TOP_K = 10
+# Calibration of raw MiniLM cosine similarity (unrelated pairs ~0.0-0.2, strong
+# matches ~0.45-0.7) onto the relevance scale: (sim - FLOOR) / SPAN, clipped.
+SEMANTIC_FLOOR = 0.10
+SEMANTIC_SPAN = 0.45
 MIN_CONFIDENCE = 0.30
 JOURNAL_MAX_AGE_DAYS = 7
 HALF_LIFE_DAYS = {"long_term": 120.0, "session": 1.0, "journal": 3.0}
@@ -60,6 +64,7 @@ SAFETY_TOPICS = {
     "medication": {"symptom"},
     "women_health": {"symptom"},
     "symptom": {"symptom", "activity"},
+    "health_pattern": {"symptom", "sleep", "stress", "activity"},
 }
 
 # Pairs of keys that contradict each other at the value level.
@@ -217,6 +222,7 @@ MEMORY_CATEGORIES: dict[str, tuple[str, str, str, set[str], float, bool, Optiona
     "medication": ("medication", "medical", "Medications", {"symptom", "activity"}, 0.9, True, "health"),
     "health_measurement": ("health_measurement", "medical", "Health measurement", {"activity", "symptom"}, 0.6, False, "measurements"),
     "women_health": ("women_health", "medical", "Women's health", {"symptom", "nutrition", "activity"}, 0.7, False, "women_health"),
+    "health_pattern": ("health_pattern", "medical", "Recurring pattern", {"symptom", "sleep", "stress", "activity"}, 0.85, True, "health"),
     "communication_preference": ("communication_preference", "interaction", "How you like answers", {ALL_TOPICS}, 0.7, False, None),
     "mood": ("mood", "session", "How you feel", {"stress"}, 0.6, False, None),
     "symptom": ("symptom", "session", "Health concern", {"symptom"}, 0.8, True, None),
@@ -440,7 +446,8 @@ def _relevance(item: ContextItem, query: str, query_topics: set[str], semantic: 
     lexical = min(1.0, lexical_similarity(query, item.text) * 1.5)
     candidates: list[tuple[float, str]] = [(lexical, "shares words with your question")]
     if semantic is not None:
-        candidates.append((semantic, "semantically similar to your question"))
+        calibrated = max(0.0, min(1.0, (semantic - SEMANTIC_FLOOR) / SEMANTIC_SPAN))
+        candidates.append((calibrated, "semantically similar to your question"))
     safety_shared = shared & SAFETY_TOPICS.get(item.key, set()) if item.safety_critical else set()
     if safety_shared:
         candidates.append((1.0, f"safety-relevant for {', '.join(sorted(safety_shared))}"))
@@ -469,6 +476,32 @@ def _rank(items: list[ContextItem], query: str, query_topics: set[str], now: dat
 # Public entry point
 # --------------------------------------------------------------------------
 
+def _map_semantic_hits(candidates: list[ContextItem], hits: Iterable[dict[str, Any]]) -> dict[str, float]:
+    """Attach ChromaDB similarities (FR7) to twin items.
+
+    Hits come from the vector index of the user's memories. A hit maps to the
+    item with the same memory id; profile items, whose onboarding copies are
+    what the index holds, are matched by value.
+    """
+    by_id: dict[str, float] = {}
+    by_value: dict[str, float] = {}
+    for hit in hits:
+        similarity = float(hit.get("semantic_similarity", 0.0))
+        memory_id = str(hit.get("memory_id") or hit.get("id") or "")
+        if memory_id:
+            by_id[memory_id] = max(similarity, by_id.get(memory_id, 0.0))
+        value = _normalise(str(hit.get("content", "")))
+        if value:
+            by_value[value] = max(similarity, by_value.get(value, 0.0))
+    scores: dict[str, float] = {}
+    for item in candidates:
+        matches = [by_id[item.memory_id]] if item.memory_id and item.memory_id in by_id else []
+        matches += [by_value[_normalise(v)] for v in (item.values or [item.value]) if _normalise(v) in by_value]
+        if matches:
+            scores[item.item_id] = max(matches)
+    return scores
+
+
 def construct_context(
     query: str,
     user: dict[str, Any],
@@ -477,7 +510,7 @@ def construct_context(
     session_memories: Iterable[dict[str, Any]] = (),
     conversation: Iterable[dict[str, Any]] = (),
     *,
-    semantic_scorer: Optional[ChromaSemanticScorer] = None,
+    semantic_hits: Optional[Iterable[dict[str, Any]]] = None,
     user_id: str = "",
     top_k: int = TOP_K,
     now: Optional[datetime] = None,
@@ -504,9 +537,7 @@ def construct_context(
 
     interaction = [item for item in validated if item.section == "interaction"]
     candidates = [item for item in validated if item.section != "interaction"]
-    semantic_scores = None
-    if semantic_scorer is not None and candidates:
-        semantic_scores = semantic_scorer.similarities(user_id or "anonymous", query, [(c.item_id, c.text) for c in candidates])
+    semantic_scores = _map_semantic_hits(candidates, semantic_hits) if semantic_hits is not None else None
     ranked = _rank(candidates, query, query_topics, now, semantic_scores)
 
     selected: list[ContextItem] = []

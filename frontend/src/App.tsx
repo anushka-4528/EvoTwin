@@ -13,6 +13,8 @@ import {
 } from 'lucide-react'
 import './App.css'
 import { OnboardingWizard } from './OnboardingWizard'
+import { API_BASE_URL, AUTH_TOKEN_KEY, apiRequest } from './api'
+import { AdminPage, ResearchConsentPanel, ResearchPage, SupportPage } from './RolePages'
 
 const navItems = [
   { to: '/dashboard', label: 'Dashboard' },
@@ -23,29 +25,11 @@ const navItems = [
   { to: '/settings', label: 'Settings' },
 ]
 
-const API_BASE_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8000/api'
-const AUTH_TOKEN_KEY = 'vitatwin_access_token'
-
-type ApiErrorBody = { detail?: string | { msg?: string }[] }
-
-async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const headers = new Headers(options.headers)
-  const token = localStorage.getItem(AUTH_TOKEN_KEY)
-  if (token) headers.set('Authorization', `Bearer ${token}`)
-  if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json')
-  }
-  const response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers })
-  const body = await response.json().catch(() => null) as ApiErrorBody | null
-  if (!response.ok) {
-    const detail = body?.detail
-    const message = typeof detail === 'string'
-      ? detail
-      : Array.isArray(detail) ? detail.map((item) => item.msg).filter(Boolean).join(', ') : ''
-    throw new Error(message || `Request failed (${response.status})`)
-  }
-  return body as T
-}
+const roleNavItems = [
+  { to: '/admin', label: 'Admin', roles: ['admin'] },
+  { to: '/research', label: 'Research', roles: ['admin', 'researcher'] },
+  { to: '/support', label: 'Support', roles: ['admin', 'support'] },
+]
 
 type ChatSession = { id: string; title: string; updated_at: string }
 type ChatMessage = {
@@ -78,6 +62,13 @@ type ChatAnswer = {
   context_used: UsedContextItem[]
   context_profile?: ContextProfile
   prompt_slots?: PromptSlots
+  confidence_score?: number | null
+  memory_evolution?: {
+    applied_changes: { category: string; activity: string; description?: string }[]
+    pending_change?: PendingTwinChange | null
+    memory_type?: string | null
+    clarification_required?: string | null
+  } | null
 }
 type HealthLog = {
   id: string
@@ -146,6 +137,8 @@ type UserProfile = {
   women_health_conditions: string[]
   women_health_conditions_other?: string | null
   onboarding_completed: boolean
+  role?: 'user' | 'admin' | 'researcher' | 'support'
+  research_consent?: boolean
 }
 type ProfileForm = {
   full_name: string
@@ -199,7 +192,7 @@ type DigitalTwin = {
   updated_at?: string
 }
 type TwinHistoryEvent = { id: string; event_type: string; summary: string; created_at: string }
-type PendingTwinChange = { id: string; category: string; value: string }
+type PendingTwinChange = { id: string; category: string; value: string; reason?: string }
 type MedicalReport = {
   id: string
   filename: string
@@ -306,7 +299,7 @@ function AuthenticatedApp({
 
           {currentUser.onboarding_completed && (
             <nav className="nav-list" aria-label="Main navigation">
-              {navItems.map((item) => (
+              {[...navItems, ...roleNavItems.filter((item) => item.roles.includes(currentUser.role ?? 'user'))].map((item) => (
                 <NavLink
                   key={item.to}
                   to={item.to}
@@ -335,6 +328,9 @@ function AuthenticatedApp({
           <Route path="/insights" element={<InsightsPage />} />
           <Route path="/twin" element={<TwinPage />} />
           <Route path="/settings" element={<SettingsPage onSignOut={onSignOut} />} />
+          {currentUser.role === 'admin' && <Route path="/admin" element={<AdminPage currentUserEmail={currentUser.email} />} />}
+          {['admin', 'researcher'].includes(currentUser.role ?? '') && <Route path="/research" element={<ResearchPage />} />}
+          {['admin', 'support'].includes(currentUser.role ?? '') && <Route path="/support" element={<SupportPage />} />}
           <Route path="*" element={<Navigate to="/dashboard" replace />} />
         </Routes>
       </main>
@@ -664,6 +660,7 @@ const memoryCategoryNames: Record<string, string> = {
   mood: 'How you feel',
   symptom: 'Health concern',
   current_feedback: 'Your note',
+  health_pattern: 'Recurring pattern',
 }
 
 function memoryCategoryLabel(category: string) {
@@ -791,7 +788,7 @@ function ChatPage() {
       setFeedbackMessage(evolution?.clarification_required
         ?? (evolution?.pending_change ? 'This persistent or sensitive change needs your confirmation before it is saved.'
           : evolution?.applied_changes.length
-            ? `Saved from your message: ${evolution.applied_changes.map((change) => change.activity).join(', ')}.`
+            ? `Saved from your message: ${evolution.applied_changes.map((change) => change.description ?? change.activity).join(' ')}`
             : ''))
       setShowContext(false)
       setDraft('')
@@ -818,14 +815,22 @@ function ChatPage() {
     setIsSendingFeedback(true)
     setFeedbackMessage('')
     try {
-      const result = await apiRequest<{ applied_changes: { description: string }[]; summary: string; twin_version: number }>(
+      const result = await apiRequest<{
+        applied_changes: { description: string }[]
+        summary: string
+        twin_version: number
+        pending_change?: PendingTwinChange | null
+        clarification_required?: string | null
+      }>(
         `/chat/sessions/${activeSessionId}/feedback`,
         { method: 'POST', body: JSON.stringify({ rating: feedbackRating, correction: correction.trim() || null, message_id: answer?.message.id ?? null }) },
       )
       setPendingChange(result.pending_change ?? null)
-      setFeedbackMessage(result.applied_changes.length
-        ? `Your digital twin was updated (version ${result.twin_version}). ${result.summary}`
-        : 'Thanks, your feedback was recorded.')
+      setFeedbackMessage(result.clarification_required
+        ?? (result.pending_change ? 'This persistent or sensitive change needs your confirmation before it is saved.'
+          : result.applied_changes.length
+            ? `Your digital twin was updated (version ${result.twin_version}). ${result.summary}`
+            : 'Thanks, your feedback was recorded.'))
       setCorrection('')
     } catch (feedbackError) {
       setFeedbackMessage(feedbackError instanceof Error ? feedbackError.message : 'Unable to record feedback.')
@@ -906,6 +911,9 @@ function ChatPage() {
             {answer.evidence_sources.length > 0 && (
               <ContextList title="Information sources" items={answer.evidence_sources.map((source) => source.title ?? source.source ?? 'Reference')} />
             )}
+            {answer.confidence_score != null && (
+              <p className="text-copy"><span className="confidence-pill" title="How well this answer is supported by your saved details and health guidelines. It is not medical certainty.">Support confidence {Math.round(answer.confidence_score * 100)}%</span></p>
+            )}
             <p className="safety-note">{answer.safety_notice}</p>
             <p className="text-copy">{answer.uncertainty}</p>
             <button className="ghost-btn context-toggle" type="button" aria-expanded={showContext} onClick={() => setShowContext((visible) => !visible)}>
@@ -926,7 +934,7 @@ function ChatPage() {
               {feedbackMessage && <p className="feedback-message" role="status">{feedbackMessage}</p>}
               {pendingChange && (
                 <div className="response-feedback-actions">
-                  <p>Proposed {pendingChange.category.replaceAll('_', ' ')} update: <strong>{pendingChange.value}</strong></p>
+                  <p>{pendingChange.category === 'health_pattern' ? 'Save this as a recurring pattern?' : `Proposed ${pendingChange.category.replaceAll('_', ' ')} update:`} <strong>{pendingChange.value}</strong>{pendingChange.reason ? ` (${pendingChange.reason})` : ''}</p>
                   <button type="button" className="primary-btn" onClick={() => void resolvePendingChange('confirm')}>Confirm change</button>
                   <button type="button" className="ghost-btn" onClick={() => void resolvePendingChange('reject')}>Decline</button>
                 </div>
@@ -1672,6 +1680,7 @@ function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
             <p className="text-copy">Download a copy of your profile, journal, saved preferences, and conversations.</p>
             <div className="settings-actions"><button type="button" className="ghost-btn" onClick={() => void handleExport()}><Download size={16} /> Download my information</button><button type="button" className="ghost-btn" onClick={() => void handleClearSessionMemory()}>Clear today’s notes</button></div>
           </Panel>
+          <ResearchConsentPanel />
           <Panel title="Security">
             <form className="password-form" onSubmit={(event) => void handleChangePassword(event)}>
               <label>Current password<input type="password" autoComplete="current-password" value={currentPassword} onChange={(event) => setCurrentPassword(event.target.value)} required /></label>

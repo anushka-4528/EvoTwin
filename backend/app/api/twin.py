@@ -73,6 +73,7 @@ async def pending_evolution_changes(current_user: Dict[str, Any] = Depends(get_c
             "id": str(event["_id"]),
             "category": event["category"],
             "value": event["new_value"],
+            "reason": event.get("reason"),
         })
     return changes
 

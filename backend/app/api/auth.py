@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials
 from bson import ObjectId
 from bson.errors import InvalidId
@@ -26,6 +26,8 @@ from app.services.memory_service import (
     sync_vector_index_entry,
 )
 from app.services.vector_service import vector_memory_service
+from app.services.audit import record_audit, record_system_event
+from app.core.rate_limit import AUTH_LIMIT, limiter
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -38,7 +40,8 @@ def _user_object_id(user_id: str) -> ObjectId:
 
 
 @router.post("/register", response_model=TokenResponse)
-async def register_user(payload: UserCreate):
+@limiter.limit(AUTH_LIMIT)
+async def register_user(request: Request, payload: UserCreate):
     db = get_db()
     existing = await db.users.find_one({"email": payload.email.lower()})
     if existing:
@@ -62,6 +65,9 @@ async def register_user(payload: UserCreate):
         "health_history": None,
         "lifestyle_summary": None,
         "onboarding_completed": False,
+        "role": "admin" if payload.email.lower() in get_settings().admin_email_set else "user",
+        "research_consent": False,
+        "disabled": False,
         "created_at": datetime.utcnow(),
     }
     result = await db.users.insert_one(user_doc)
@@ -85,11 +91,19 @@ async def register_user(payload: UserCreate):
 
 
 @router.post("/login", response_model=TokenResponse)
-async def login_user(payload: UserLogin):
+@limiter.limit(AUTH_LIMIT)
+async def login_user(request: Request, payload: UserLogin):
     db = get_db()
     user = await db.users.find_one({"email": payload.email.lower()})
     if not user or not verify_password(payload.password, user["password_hash"]):
+        await record_system_event("warning", "auth", "Failed login attempt")
         raise HTTPException(status_code=401, detail="Invalid email or password")
+    if user.get("disabled"):
+        raise HTTPException(status_code=403, detail="This account has been disabled")
+    if payload.email.lower() in get_settings().admin_email_set and user.get("role") != "admin":
+        await db.users.update_one({"_id": user["_id"]}, {"$set": {"role": "admin"}})
+        user["role"] = "admin"
+        await record_audit(str(user["_id"]), "role_bootstrap", str(user["_id"]), {"role": "admin", "via": "ADMIN_EMAILS"})
     if "onboarding_completed" not in user:
         user["onboarding_completed"] = bool(user.get("age") is not None and user.get("goals"))
     token = create_access_token(str(user["_id"]))
@@ -174,7 +188,7 @@ async def update_me(payload: UserProfileUpdate, current_user: Dict[str, Any] = D
     purge_categories: set[str] = set()
     purge_report_data = False
     if update_data.get("health_consent") == "No":
-        purge_categories.update({"health_history", "health_condition", "allergy", "medical_report_excerpt"})
+        purge_categories.update({"health_history", "health_condition", "allergy", "medical_report_excerpt", "health_pattern"})
         purge_report_data = True
     if update_data.get("health_measurements_consent") == "No":
         purge_categories.add("health_measurement")
@@ -240,7 +254,7 @@ async def complete_onboarding(payload: OnboardingComplete, current_user: Dict[st
     revoked_categories: set[str] = set()
     purge_report_data = False
     if payload.health_consent != "Yes":
-        revoked_categories.update({"health_history", "health_condition", "allergy", "medical_report_excerpt"})
+        revoked_categories.update({"health_history", "health_condition", "allergy", "medical_report_excerpt", "health_pattern"})
         purge_report_data = True
     if payload.health_measurements_consent != "Yes":
         revoked_categories.add("health_measurement")
@@ -460,4 +474,6 @@ async def delete_me(current_user: Dict[str, Any] = Depends(get_current_user)):
     await db.medical_reports.delete_many({"user_id": current_user["user_id"]})
     await db.recommendations.delete_many({"user_id": current_user["user_id"]})
     await db.twin_history.delete_many({"user_id": current_user["user_id"]})
+    for collection in ("state_observations", "memory_updates", "context_profiles"):
+        await db[collection].delete_many({"user_id": current_user["user_id"]})
     return {"status": "deleted"}

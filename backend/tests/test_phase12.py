@@ -45,8 +45,9 @@ def test_validate_gemini_empty_and_invalid():
 def test_generate_gemini_missing_key(monkeypatch):
     from app.core import config
 
-    config.get_settings.cache_clear()
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    # Blank the key on the settings object: .env may hold a real key, which
+    # would otherwise turn this into a live API call.
+    monkeypatch.setattr(config.get_settings(), "gemini_api_key", "")
     with pytest.raises(GeminiConfigurationError):
         asyncio.run(generate_gemini_response("system", "query"))
 

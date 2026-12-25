@@ -1,13 +1,9 @@
 """Relevance scoring used by the Adaptive Context Construction Module (ACCM).
 
-Two scorers are available:
-
-* A lexical/topic scorer (always available, deterministic, no downloads). It
-  maps text onto well-being topics and computes a token cosine similarity.
-* An optional ChromaDB embedding scorer (``SEMANTIC_BACKEND=chroma``). Twin
-  items are stored as vectors in a per-user collection and the query is
-  compared by cosine distance. If ChromaDB or its embedding model is not
-  available the ACCM silently falls back to the lexical scorer.
+The lexical/topic scorer here is always available and deterministic. When
+SEMANTIC_BACKEND=chroma, the ACCM also receives embedding similarities from the
+ChromaDB memory index (app.services.vector_service) and uses whichever signal
+is stronger for each item.
 """
 
 from __future__ import annotations
@@ -85,54 +81,3 @@ def lexical_similarity(query: str, text: str) -> float:
 
 def stable_id(*parts: str) -> str:
     return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:16]
-
-
-class ChromaSemanticScorer:
-    """Embedding similarity backed by a persistent ChromaDB collection per user."""
-
-    _client = None
-    _disabled = False
-
-    def __init__(self, persist_directory: str):
-        self.persist_directory = persist_directory
-
-    def _get_client(self):
-        if ChromaSemanticScorer._disabled:
-            return None
-        if ChromaSemanticScorer._client is None:
-            try:
-                import chromadb  # noqa: PLC0415 - optional dependency
-
-                ChromaSemanticScorer._client = chromadb.PersistentClient(path=self.persist_directory)
-            except Exception as exc:  # pragma: no cover - depends on local install
-                logger.warning("ChromaDB unavailable (%s); using lexical relevance scoring.", type(exc).__name__)
-                ChromaSemanticScorer._disabled = True
-                return None
-        return ChromaSemanticScorer._client
-
-    def similarities(self, user_id: str, query: str, items: Iterable[tuple[str, str]]) -> Optional[dict[str, float]]:
-        """Return {item_id: cosine similarity} or None when embeddings are unavailable."""
-        items = list(items)
-        client = self._get_client()
-        if client is None or not items:
-            return None
-        try:
-            collection = client.get_or_create_collection(
-                name=f"twin_{stable_id(user_id)}", metadata={"hnsw:space": "cosine"}
-            )
-            ids = [item_id for item_id, _ in items]
-            existing = set(collection.get(ids=ids)["ids"])
-            missing = [(item_id, text) for item_id, text in items if item_id not in existing]
-            if missing:
-                collection.add(ids=[item_id for item_id, _ in missing], documents=[text for _, text in missing])
-            result = collection.query(query_texts=[query], n_results=min(len(ids), collection.count()))
-            scores: dict[str, float] = {}
-            wanted = set(ids)
-            for item_id, distance in zip(result["ids"][0], result["distances"][0]):
-                if item_id in wanted:
-                    scores[item_id] = max(0.0, min(1.0, 1.0 - float(distance)))
-            return scores
-        except Exception as exc:  # pragma: no cover - depends on model download / disk
-            logger.warning("ChromaDB scoring failed (%s); using lexical relevance scoring.", type(exc).__name__)
-            ChromaSemanticScorer._disabled = True
-            return None

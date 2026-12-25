@@ -194,3 +194,17 @@ def test_twin_evolves_and_changes_the_next_prompt(monkeypatch):
     trace = client.get(f"/api/chat/messages/{second['message']['id']}/trace", headers=headers).json()
     assert "Maintain this tone" in trace["rpe"]["system_instruction"]
     assert trace["context_profile"]["stats"]["selected"] >= 1
+
+
+def test_rpe_uses_retrieved_grounding_and_falls_back_to_curated():
+    from app.services.knowledge_retrieval import retrieve_guidelines
+
+    profile = construct_context("How much exercise per week?", USER, now=NOW)
+    # Under tests the LlamaIndex index is not loaded, so retrieval falls back to the curated entries.
+    curated = retrieve_guidelines("How much exercise per week?", set(profile.query_topics))
+    assert curated and curated[0]["publisher"] == "World Health Organization"
+    retrieved = [{"fact": "Retrieved passage.", "title": "Doc", "publisher": "WHO", "url": ""}]
+    prompt = build_responsible_prompt("How much exercise per week?", profile, retrieved)
+    assert prompt.grounding == retrieved and "Retrieved passage." in prompt.user_prompt
+    crisis = build_responsible_prompt("I want to end it all", profile, retrieved)
+    assert crisis.grounding == []

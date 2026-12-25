@@ -1,2 +1,20 @@
 .env
 .venv/
+
+# Python / Node build output
+__pycache__/
+*.pyc
+node_modules/
+frontend/dist/
+
+# Local vector stores
+data/chroma/
+backend/data/chroma/
+
+# Benchmark downloads, API cache and per-run vector stores (results/*/report.md and summary.json are kept)
+backend/data/benchmarks/raw/
+backend/data/benchmarks/cache.sqlite
+backend/data/benchmarks/results/*/chroma/
+
+# Database backups (may contain health data)
+backend/data/backups/
