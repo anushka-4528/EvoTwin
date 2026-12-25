@@ -39,6 +39,20 @@ DIET = re.compile(r"\bi(?:'m| am)\s+(?:a\s+|now\s+)?(vegetarian|vegan|pescataria
 NOT_DIET = re.compile(r"\bi(?:'m| am)\s+(?:not|no longer)\s+(?:a\s+)?(vegetarian|vegan|pescatarian|keto)\b", re.I)
 FOOD_AVERSION = re.compile(r"\b(?:i\s+)?(?:don't|do not|can't|cannot|never|won't)\s+eat\s+([^.!?;,]+)", re.I)
 NO_LONGER = re.compile(r"\b(?:i\s+)?(?:no longer|don't|do not)\s+(?:do\s+|go\s+|like\s+|enjoy\s+|eat\s+)?([a-z][^.!?;,]*?)\s+(?:anymore|any more)\b|\bi\s+(?:stopped|quit|gave up)\s+([^.!?;,]+)", re.I)
+# "I no longer run", "I'm no longer cycling" (activities only; "no longer eat ..." needs confirmation).
+NO_LONGER_ACTIVITY = re.compile(r"\bi(?:'m| am)?\s+no longer\s+(?:do\s+|go\s+|like\s+|enjoy\s+|doing\s+|going\s+)?([a-z][^.!?;,]*)", re.I)
+# "I started swimming twice a week", "I've taken up yoga", "I now swim", "I do yoga now".
+STARTED_ACTIVITY = re.compile(
+    r"\bi(?:'ve| have)?\s+(?:just\s+|recently\s+)?(?:started|begun|began|taken up|took up)\s+(?:to\s+)?(?:doing\s+|do\s+|going\s+|go\s+)?([a-z][^.!?;,]*)"
+    r"|\bi\s+now\s+(?:do\s+|go\s+)?([a-z][^.!?;,]*)"
+    r"|\bi\s+(?:do|go)\s+([a-z][^.!?;,]*?)\s+now\b", re.I)
+# Reasons, frequency and timing around an activity ("twice a week", "because of an injury").
+ACTIVITY_DETAIL = re.compile(
+    r"\s+(?:because|since|due to|after|as|when|while|so|and|but|with|for|at|on|in|once|twice|(?:\d+|two|three|four|five|six|seven)\s+(?:times|days)"
+    r"|every|each|daily|weekly|regularly|again|today|this|last|now)\b.*$", re.I)
+NOT_ACTIVITY = re.compile(
+    r"\b(?:run(?:ning)?\s+(?:out|late|into|errands|(?:a|an|the|my|our)\s+(?:\w+\s+)?(?:business|company|shop|store|team|project|household))"
+    r"|train(?:ing)?\s+(?:as|to be|to become|new|staff|people))\b", re.I)
 GOAL = re.compile(r"\b(?:my (?:main )?goal is(?: to)?|i want to|i'm trying to|i am trying to|i'd like to|i would like to|i need to)\s+([^.!?;]+)", re.I)
 TIME_LIMIT = re.compile(r"\bi (?:only )?have (?:about |around )?(\d+\s*(?:min(?:ute)?s?|hours?))\b[^.!?;]*", re.I)
 SCHEDULE = re.compile(r"\bi (?:work|do)\s+(night shifts?|shifts?|long hours|nights|from home|night duty)\b", re.I)
@@ -98,6 +112,15 @@ def _tidy(value: str) -> str:
     return value[:1].upper() + value[1:] if value else value
 
 
+def _activity_in(match: Optional[re.Match[str]]) -> Optional[str]:
+    """The bare activity named in a match ("swimming twice a week" -> "swimming"), or None."""
+    value = next((group for group in match.groups() if group), "") if match else ""
+    if not value or NOT_ACTIVITY.search(value):
+        return None
+    value = ACTIVITY_DETAIL.sub("", value).strip()
+    return value if "activity" in detect_topics(value) else None
+
+
 def _clauses(text: str) -> list[str]:
     parts = re.split(r"[.!?;\n]+|\s+but\s+|,\s*(?=i\b)|\s+and\s+(?=i\b)", text, flags=re.I)
     return [part.strip() for part in parts if part and part.strip()]
@@ -131,6 +154,13 @@ def analyse_feedback(text: str) -> list[FeedbackSignal]:
             value = m.group(1) or m.group(2)
             kind = "activity_preference" if "activity" in detect_topics(value) else "goal"
             raw.append((kind, value, clause, True))
+            continue
+        # The bare activity is passed as the clause, so "started yoga this week" stays a lasting fact.
+        if activity := _activity_in(NO_LONGER_ACTIVITY.search(clause)):
+            raw.append(("activity_preference", activity, activity, True))
+            continue
+        if activity := _activity_in(STARTED_ACTIVITY.search(clause)):
+            raw.append(("activity_preference", activity, activity, False))
             continue
         if m := GOAL.search(clause):
             raw.append(("goal", m.group(1), clause, False))
@@ -208,7 +238,8 @@ def learnable_statements(message: str) -> str:
             if QUESTION_START.match(clause):
                 continue
             signals = analyse_feedback(clause)
-            if any(sig.kind != "note" and (sig.kind != "state" or STATE.search(clause) or state_keys(clause)) for sig in signals):
+            if any(sig.kind != "note" and (sig.kind != "state" or STATE.search(clause) or state_keys(clause)) for sig in signals) \
+                    or classify_feedback(clause).get("pending_change"):  # e.g. "I switched to vegan"
                 kept.append(clause)
     return ". ".join(kept)
 
@@ -219,6 +250,8 @@ def classify_feedback(text: str) -> dict[str, Any]:
     preferred = set()
     avoided = set()
     for signal in signals:
+        if signal.negate:
+            continue  # "I don't run anymore" removes a preference; it must not be read as liking it
         if signal.kind == "activity_preference":
             activity_changes.append({"category": "preferred_activities", "activity": signal.value})
             preferred.add(signal.value.casefold())
@@ -442,8 +475,22 @@ async def resolve_evolution_change(
 
 
 # ---------------------------------------------------------------- 8.5 ------
+def _roots(text: str) -> list[str]:
+    """Word roots, so that "Run" matches "Running" and "Cycle" matches "Cycling"."""
+    roots = []
+    for word in re.findall(r"[a-z]+", text):
+        if word.endswith("ing") and len(word) > 5:
+            word = word[:-3]
+            if len(word) > 2 and word[-1] == word[-2]:
+                word = word[:-1]
+        roots.append(word[:-1] if word.endswith("e") and len(word) > 3 else word)
+    return roots
+
+
 def _same(a: str, b: str) -> bool:
     a, b = a.casefold().strip(), b.casefold().strip()
+    if _roots(a) and _roots(a) == _roots(b):
+        return True
     return a == b or (len(a) > 3 and len(b) > 3 and (a in b or b in a))
 
 

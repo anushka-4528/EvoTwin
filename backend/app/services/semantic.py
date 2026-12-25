@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 TOPIC_TERMS: dict[str, tuple[str, ...]] = {
     "activity": (
         "exercis", "workout", "movement", "activit", "train", "run", "jog", "walk", "sport", "cycl", "bike",
-        "fitness", "gym", "yoga", "swim", "stretch", "step", "strength", "cardio", "hike", "danc", "pilates",
+        "fitness", "gym", "yoga", "swim", "stretch", "step", "strength", "cardio", "hik", "danc", "pilates",
     ),
     "sleep": ("sleep", "rest", "tired", "fatigu", "recover", "insomni", "nap", "bedtime", "wake", "exhaust"),
     "nutrition": (
