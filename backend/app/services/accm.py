@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterable, Optional
 
-from app.services.semantic import detect_topics, lexical_similarity, stable_id
+from app.services.semantic import detect_topics, is_small_talk, lexical_similarity, stable_id
 
 ALL_TOPICS = "*"
 
@@ -58,7 +58,7 @@ HALF_LIFE_DAYS = {"long_term": 120.0, "session": 1.0, "journal": 3.0}
 
 # Topics for which a safety-critical item is always included at full relevance.
 SAFETY_TOPICS = {
-    "allergy": {"nutrition", "symptom"},
+    "allergy": {"nutrition", "symptom", "weight"},
     "health_condition": {"activity", "symptom", "weight"},
     "health_history": {"activity", "symptom"},
     "medication": {"symptom"},
@@ -66,6 +66,11 @@ SAFETY_TOPICS = {
     "symptom": {"symptom", "activity"},
     "health_pattern": {"symptom", "sleep", "stress", "activity"},
 }
+
+# A question with no recognisable topic ("Suggest a morning routine", "What should
+# I pack for the trip?") may touch any part of daily life. Not knowing the topic is
+# not evidence that nothing is relevant, so it is ranked against all everyday topics.
+BROAD_TOPICS = {"activity", "nutrition", "sleep", "stress"}
 
 # Pairs of keys that contradict each other at the value level.
 OPPOSING_KEYS = [("preferred_activities", "avoided_activities")]
@@ -192,7 +197,7 @@ PROFILE_FIELDS: list[tuple[str, str, str, str, set[str], float, bool, Optional[s
     ("age", "Age", "age", "personal", {"activity", "symptom", "weight"}, 0.5, False, None),
     ("health_history", "Health history", "health_history", "medical", {"symptom", "activity"}, 0.85, True, "health"),
     ("health_conditions", "Health conditions", "health_condition", "medical", {"symptom", "activity", "nutrition", "weight"}, 0.95, True, "health"),
-    ("allergies", "Allergies", "allergy", "medical", {"nutrition", "symptom"}, 1.0, True, "health"),
+    ("allergies", "Allergies", "allergy", "medical", {"nutrition", "symptom", "weight"}, 1.0, True, "health"),
     ("medications_details", "Medications", "medication", "medical", {"symptom", "activity"}, 0.9, True, "health"),
     ("heart_rate", "Resting heart rate", "health_measurement", "medical", {"activity", "symptom"}, 0.6, False, "measurements"),
     ("blood_glucose", "Blood glucose", "health_measurement", "medical", {"nutrition", "symptom"}, 0.6, False, "measurements"),
@@ -218,7 +223,7 @@ MEMORY_CATEGORIES: dict[str, tuple[str, str, str, set[str], float, bool, Optiona
     "constraint": ("constraint", "lifestyle", "Routine constraint", {"activity", "sleep", "nutrition", "stress"}, 0.7, False, None),
     "personal_information": ("personal", "personal", "Personal information", set(), 0.4, False, None),
     "health_condition": ("health_condition", "medical", "Health conditions", {"symptom", "activity", "nutrition", "weight"}, 0.95, True, "health"),
-    "allergy": ("allergy", "medical", "Allergies", {"nutrition", "symptom"}, 1.0, True, "health"),
+    "allergy": ("allergy", "medical", "Allergies", {"nutrition", "symptom", "weight"}, 1.0, True, "health"),
     "medication": ("medication", "medical", "Medications", {"symptom", "activity"}, 0.9, True, "health"),
     "health_measurement": ("health_measurement", "medical", "Health measurement", {"activity", "symptom"}, 0.6, False, "measurements"),
     "women_health": ("women_health", "medical", "Women's health", {"symptom", "nutrition", "activity"}, 0.7, False, "women_health"),
@@ -526,6 +531,10 @@ def construct_context(
         if previous_user_turns:
             query_topics = detect_topics(str(previous_user_turns[-1].get("content", "")))
 
+    # The RPE still sees the detected topics only, so a broad question keeps its general role.
+    broad = not query_topics and not is_small_talk(query)
+    ranking_topics = BROAD_TOPICS if broad else query_topics
+
     discovered = [
         *_discover_profile(user),
         *_discover_memories(long_term_memories, "long_term"),
@@ -538,7 +547,7 @@ def construct_context(
     interaction = [item for item in validated if item.section == "interaction"]
     candidates = [item for item in validated if item.section != "interaction"]
     semantic_scores = _map_semantic_hits(candidates, semantic_hits) if semantic_hits is not None else None
-    ranked = _rank(candidates, query, query_topics, now, semantic_scores)
+    ranked = _rank(candidates, query, ranking_topics, now, semantic_scores)
 
     selected: list[ContextItem] = []
     for item in ranked:
@@ -563,6 +572,7 @@ def construct_context(
         interaction=interaction,
         excluded=excluded,
         conflicts=conflicts,
-        stats={"discovered": len(discovered), "validated": len(validated), "selected": len(selected) + len(interaction)},
+        stats={"discovered": len(discovered), "validated": len(validated), "selected": len(selected) + len(interaction),
+               "broad_question": broad},
         scorer="chroma" if semantic_scores is not None else "lexical",
     )

@@ -20,13 +20,14 @@ logger = logging.getLogger(__name__)
 # the prefixes (so "run" matches "running" and "runner").
 TOPIC_TERMS: dict[str, tuple[str, ...]] = {
     "activity": (
-        "exercis", "workout", "movement", "activit", "train", "run", "jog", "walk", "sport", "cycl", "bike",
+        "exercis", "workout", "movement", "activ", "train", "run", "jog", "walk", "sport", "cycl", "bike",
         "fitness", "gym", "yoga", "swim", "stretch", "step", "strength", "cardio", "hik", "danc", "pilates",
     ),
     "sleep": ("sleep", "rest", "tired", "fatigu", "recover", "insomni", "nap", "bedtime", "wake", "exhaust"),
     "nutrition": (
         "food", "diet", "eat", "meal", "nutri", "breakfast", "lunch", "dinner", "snack", "protein", "vegetarian",
         "vegan", "calori", "carb", "sugar", "fruit", "vegetabl", "cook", "recipe", "allerg",
+        "restaurant", "grocer", "hungry", "hunger", "picnic", "bake", "baking",
     ),
     "hydration": ("water", "hydrat", "drink", "thirst", "fluid"),
     "stress": (
@@ -67,6 +68,17 @@ def detect_topics(text: str) -> set[str]:
         for topic, prefixes in TOPIC_TERMS.items()
         if any(token.startswith(prefix) for token in tokens for prefix in prefixes)
     }
+
+
+SMALL_TALK = {
+    "hi", "hello", "hey", "thanks", "thank", "ok", "okay", "bye", "goodbye", "good", "great", "nice", "cool", "yes", "yeah",
+    "yep", "no", "nope", "sure", "morning", "afternoon", "evening", "night", "there", "lot", "much", "evotwin",
+}
+
+
+def is_small_talk(text: str) -> bool:
+    """Greetings, thanks and bare yes/no replies, which need no personal context."""
+    return all(token in SMALL_TALK for token in tokenize(text))
 
 
 def lexical_similarity(query: str, text: str) -> float:

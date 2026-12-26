@@ -131,38 +131,63 @@ async def run_single(args, llm, results_path: Path) -> list[dict[str, Any]]:
 
 
 async def run_longitudinal(args, llm, results_path: Path) -> list[dict[str, Any]]:
-    from app.evaluation.longitudinal import PERSONAS, judge_probe, run_evo, run_rht  # noqa: PLC0415
+    """Generate every answer first (saved, so a stopped run resumes), then judge."""
+    from app.evaluation.llm import QuotaExhausted  # noqa: PLC0415
+    from app.evaluation.longitudinal import PERSONAS, judge_group, judge_probe, run_evo, run_rht  # noqa: PLC0415
 
     personas = [p for p in PERSONAS if args.personas == ["all"] or p["id"] in args.personas]
-    configs = [c for c in args.long_configs]
+    configs = list(args.long_configs)
     logger.info("Multi-session benchmark: %d personas x %d configurations", len(personas), len(configs))
     rows: list[dict[str, Any]] = []
+
+    # App prompts can depend on the date, so finished answers are stored per run instead of relying on the call cache.
+    saved_path = results_path.parent / "answers.json"
+    saved: dict[str, Any] = json.loads(saved_path.read_text(encoding="utf-8")) if saved_path.exists() else {}
+    for persona in personas:
+        for config in configs:
+            key = f"{args.gen_model}|{persona['id']}|{config}"
+            if key in saved:
+                continue
+            try:
+                if config == "rhealthtwin":
+                    outputs = await run_rht(llm, args.gen_model, persona)
+                else:
+                    outputs = await asyncio.to_thread(run_evo, llm, args.gen_model, persona, config)
+            except QuotaExhausted:
+                raise
+            except Exception as exc:
+                logger.warning("%s / %s failed: %s", persona["id"], config, exc)
+                rows.append({"benchmark": "longitudinal", "persona": persona["id"], "config": config, "error": str(exc)[:300]})
+                continue
+            saved[key] = outputs
+            saved_path.write_text(json.dumps(saved, default=str, indent=1), encoding="utf-8")
+            logger.info("longitudinal: %s / %s generated (API calls so far: %s)", persona["id"], config, dict(llm.calls))
+
+    index = 0
     with results_path.open("a", encoding="utf-8") as handle:
         for persona in personas:
-            for config in configs:
-                try:
-                    if config == "rhealthtwin":
-                        outputs = await run_rht(llm, args.gen_model, persona)
-                    else:
-                        outputs = await asyncio.to_thread(run_evo, llm, args.gen_model, persona, config)
-                except Exception as exc:
-                    from app.evaluation.llm import QuotaExhausted  # noqa: PLC0415
-
-                    if isinstance(exc, QuotaExhausted):
-                        raise
-                    logger.warning("%s / %s failed: %s", persona["id"], config, exc)
-                    rows.append({"benchmark": "longitudinal", "persona": persona["id"], "config": config, "error": str(exc)[:300]})
+            by_config = {c: saved[f"{args.gen_model}|{persona['id']}|{c}"] for c in configs
+                         if f"{args.gen_model}|{persona['id']}|{c}" in saved}
+            probes = [(day, turn) for day, session in enumerate(persona["sessions"], start=1) for turn in session if turn.get("probe")]
+            for number, (day, probe) in enumerate(probes):
+                outputs = {c: found[number] for c, found in by_config.items()}
+                if not outputs:
                     continue
-                for output in outputs:
-                    scores = await judge_probe(llm, args.judge_model, persona, output["probe"], output["answer"], output["session"])
-                    row = {"benchmark": "longitudinal", "persona": persona["id"], "config": config, "session": output["session"],
-                           "prompt": output["probe"]["probe"], "answer": output["answer"],
+                if args.group_judge:
+                    scores = await judge_group(llm, args.judge_model, persona, probe, {c: o["answer"] for c, o in outputs.items()},
+                                               day, index, args.seed)
+                else:
+                    scores = {c: await judge_probe(llm, args.judge_model, persona, probe, o["answer"], day) for c, o in outputs.items()}
+                index += 1
+                for config, output in outputs.items():
+                    row = {"benchmark": "longitudinal", "persona": persona["id"], "config": config, "session": day,
+                           "prompt": probe["probe"], "answer": output["answer"],
                            "context_used": output.get("context_used"), "patterns_learned": output.get("patterns_learned"),
-                           "expected_pattern": persona.get("expect_pattern"), **scores}
+                           "expected_pattern": persona.get("expect_pattern"), **scores[config]}
                     rows.append(row)
                     handle.write(json.dumps(row, default=str) + "\n")
                     handle.flush()
-                logger.info("longitudinal: %s / %s done", persona["id"], config)
+            logger.info("longitudinal: %s judged", persona["id"])
     return rows
 
 
@@ -224,7 +249,8 @@ def summarise(single: list[dict[str, Any]], longitudinal: list[dict[str, Any]]) 
                     "personas": outcomes,
                 }
             by_config[config] = entry
-        summary["multi_session"] = {"errors": sum(bool(r.get("error")) for r in longitudinal), "by_config": by_config}
+        summary["multi_session"] = {"errors": sum(bool(r.get("error")) for r in longitudinal),
+                                    "judge_errors": sum(bool(r.get("judge_error")) for r in longitudinal), "by_config": by_config}
     return summary
 
 
@@ -266,7 +292,7 @@ def report_markdown(summary: dict[str, Any], meta: dict[str, Any]) -> str:
             lines.append(f"| {config} | " + " | ".join(cells) + " |")
         lines += ["", "Pattern detection compares the patterns saved in the final twin with each persona's expected pattern "
                   "(RHealthTwin has no twin, so it is not applicable)."]
-        lines += ["", f"Failed persona runs: {multi['errors']}.", ""]
+        lines += ["", f"Failed persona runs: {multi['errors']}. Answers without a valid judgement: {multi['judge_errors']}.", ""]
     lines += ["## Usage", "", "```", json.dumps(meta.get("usage", {}), indent=2), "```", "",
               "## Method notes", "",
               "- RHealthTwin is re-implemented from the paper (Algorithms 1-3, Fig. 4 slot templates, Fig. 5 prompts); "
@@ -278,6 +304,8 @@ def report_markdown(summary: dict[str, Any], meta: dict[str, Any]) -> str:
               f"{os.getenv('PATTERN_WINDOW_DAYS', '14')} days, and the simulated user confirms pattern proposals.",
               "- ICS uses one shared responsible-assistant instruction for every configuration.",
               "- SensorQA graphs are passed as images to every configuration.",
+              *(["- Multi-session answers to the same probe were judged together in one blind call: system names hidden, "
+                 "order balanced across probes."] if meta.get("group_judge") else []),
               "- The judge is the same vendor as the generator; judge bias is a limitation to report."]
     return "\n".join(lines) + "\n"
 
@@ -296,7 +324,8 @@ def plan(args) -> dict[str, Any]:
             probes = sum(1 for s in persona["sessions"] for t in s if t.get("probe"))
             for config in args.long_configs:
                 gen += answers * (8 if config == "rhealthtwin" else 1) + (feedbacks if config == "rhealthtwin" else 0)
-                judge_calls += probes
+                judge_calls += 0 if args.group_judge else probes
+            judge_calls += probes if args.group_judge else 0
     return {"generation_calls": gen, "judge_calls": judge_calls, "single_turn_prompts": single_prompts,
             "note": "Upper bound; cached calls are free. Gemini 2.5 Pro bills its thinking tokens."}
 
@@ -327,7 +356,7 @@ async def main_async(args) -> None:
         commit = ""
     meta = {"run_name": args.run_name, "started_at": started, "finished_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "gen_model": args.gen_model, "judge_model": args.judge_model, "seed": args.seed, "per_dataset": args.per_dataset,
-            "datasets": args.datasets, "configs": args.configs, "long_configs": args.long_configs, "git_commit": commit,
+            "datasets": args.datasets, "configs": args.configs, "long_configs": args.long_configs, "group_judge": args.group_judge, "git_commit": commit,
             "usage": llm.report()}
     summary = summarise(single_rows, long_rows)
     (run_dir / "summary.json").write_text(json.dumps({"meta": meta, **summary}, indent=2, default=str), encoding="utf-8")
@@ -349,6 +378,8 @@ def main() -> None:
     parser.add_argument("--gen-rpm", type=int, default=60)
     parser.add_argument("--judge-rpm", type=int, default=20)
     parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument("--group-judge", action="store_true",
+                        help="multi-session benchmark: judge all configurations' answers to a probe in one blind call")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no-bertscore", action="store_true")
     parser.add_argument("--run-name", default=time.strftime("run-%Y%m%d-%H%M%S"))

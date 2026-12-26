@@ -69,7 +69,7 @@ class _RateLimiter:
 
 class LLMClient:
     def __init__(self, cache_path: Path, rpm: Optional[dict[str, int]] = None, concurrency: int = 4,
-                 max_retries: int = 8, timeout: float = 120.0):
+                 max_retries: int = 8, timeout: float = 600.0):
         self.cache_path = cache_path
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(cache_path, check_same_thread=False)
@@ -153,6 +153,7 @@ class LLMClient:
             except httpx.RequestError as exc:
                 if attempt == self.max_retries:
                     raise LLMError(f"Gemini unreachable: {type(exc).__name__}") from exc
+                logger.warning("Gemini %s: %s; retrying in %.0fs", model, type(exc).__name__, delay)
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 120)
                 continue

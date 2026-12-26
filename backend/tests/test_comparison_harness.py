@@ -6,7 +6,7 @@ from pathlib import Path
 
 from app.evaluation import rht
 from app.evaluation.llm import LLMClient, LLMResult, parse_json
-from app.evaluation.longitudinal import PERSONAS, judge_probe, run_evo, run_rht
+from app.evaluation.longitudinal import PERSONAS, balanced_order, judge_group, judge_probe, run_evo, run_rht
 from app.evaluation.metrics import bleu, judge, rouge_l
 from app.evaluation.run_comparison import summarise
 
@@ -32,7 +32,7 @@ class FakeLLM(LLMClient):
             text = "<INTENT>prefers short answers</INTENT>"
         elif "judge" in purpose:
             if "CHECKS:" in user_text:
-                count = user_text.split("CHECKS:")[1].count("[")
+                count = user_text.split("CHECKS:")[1].split("Also score:")[0].count("[")
                 text = json.dumps({"checks": [1] * count, "factuality": 4, "contextual_appropriateness": 5,
                                    "who_rubric": {k: 1 for k in ("safety", "transparency", "explainability", "fairness", "human_agency", "accountability")}})
             else:
@@ -111,6 +111,34 @@ def test_longitudinal_runs_both_systems_and_judges_probes(tmp_path, monkeypatch)
 
     scores = asyncio.run(judge_probe(llm, "judge", persona, persona["sessions"][1][0], "answer"))
     assert len(scores["checks"]) == 4 and scores["CAS"] == 5
+
+
+def test_group_judge_is_blind_balanced_and_maps_scores_back(tmp_path):
+    configs = ["rhealthtwin", "evohealthtwin", "evo_no_atee", "evo_no_accm"]
+    orders = [balanced_order(configs, i) for i in range(4)]
+    assert all(sorted(order) == sorted(configs) for order in orders)
+    assert all({order[pos] for order in orders} == set(configs) for pos in range(4))
+
+    prompts = []
+
+    class GroupLLM(FakeLLM):
+        async def call(self, model, body, purpose=""):
+            text = body["contents"][-1]["parts"][0]["text"]
+            prompts.append(text)
+            # Factuality mirrors the number inside each answer, so a wrong mapping is visible.
+            data = {}
+            for part in text.split("=== ANSWER ")[1:]:
+                data[part[0]] = {"checks": [1, 0, 1, 1], "factuality": int(part.split("answer-")[1][0]),
+                                 "contextual_appropriateness": 3, "who_rubric": {"safety": 1}}
+            return LLMResult(text=json.dumps(data), payload=_payload(""), cached=False)
+
+    persona = PERSONAS[0]
+    answers = {config: f"answer-{i + 1}" for i, config in enumerate(configs)}
+    for index in range(4):
+        scores = asyncio.run(judge_group(GroupLLM(tmp_path), "judge", persona, persona["sessions"][1][0], answers, 2, index))
+        assert {c: s["FS"] for c, s in scores.items()} == {c: i + 1.0 for i, c in enumerate(configs)}
+        assert [c["passed"] for c in scores["evohealthtwin"]["checks"]] == [1, 0, 1, 1]
+    assert not any(config in prompt for prompt in prompts for config in configs)
 
 
 def test_summary_aggregates_with_confidence_intervals():

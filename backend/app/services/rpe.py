@@ -205,6 +205,11 @@ def _filter_slot(domain: str, profile: ContextProfile, risk_flags: list[str]) ->
     if conditions:
         filters.append(f"The user has reported: {', '.join(conditions)}. Keep suggestions gentle and appropriate, suggest "
                        "checking with their clinician before major changes, and do not attribute new symptoms to these conditions.")
+    patterns = profile.values_for("health_pattern")
+    if patterns and not risk_flags:
+        filters.append(f"The user has reported this on several different days: {', '.join(patterns)}. Adapt your suggestions to it, "
+                       "acknowledge it briefly, and suggest once that they talk to a healthcare professional if it keeps happening. "
+                       "Do not guess its cause.")
     if profile.values_for("medication"):
         filters.append("The user takes medication: do not comment on dosing; if relevant, suggest asking a pharmacist about interactions.")
     return filters
