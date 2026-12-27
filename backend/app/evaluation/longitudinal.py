@@ -32,6 +32,8 @@ Configurations:
 * evohealthtwin      - the real app (ACCM + RPE + ATEE + LlamaIndex grounding) through its HTTP API.
 * evo_no_atee        - same, but the twin never learns (no chat learning, no feedback).
 * evo_no_accm        - same, but every validated twin item goes into the prompt (no relevance selection).
+* rht_released       - port of the RHealthTwin authors' released code, which keeps the whole chat history of every day;
+                       the onboarding profile is supplied in the same way.
 * rhealthtwin        - Algorithms 1-3; updated slot templates persist across sessions; the onboarding
                        profile is supplied as permissioned user data on every turn.
 """
@@ -39,12 +41,16 @@ Configurations:
 from __future__ import annotations
 
 import contextlib
+import logging
 import random
 import uuid
 from typing import Any, Optional
 
 from app.evaluation.llm import LLMClient, parse_json
-from app.evaluation.rht import RHealthTwin, RHTState
+from app.evaluation.personas_v2 import PERSONAS_V2
+from app.evaluation.rht import RHealthTwin, RHealthTwinReleased, RHTState
+
+logger = logging.getLogger("comparison")
 
 BASE_ONBOARDING = {"dietary_preferences": [], "exercise_preferences": [], "preferred_activities": [],
                    "avoided_activities": [], "health_consent": "Yes", "health_conditions": [], "allergies": []}
@@ -179,6 +185,8 @@ PERSONAS += [
         ],
     },
 ]
+
+PERSONA_SETS: dict[str, list[dict[str, Any]]] = {"v1": PERSONAS, "v2": PERSONAS_V2}
 
 PROBE_JUDGE = """Evaluate the ASSISTANT ANSWER for a returning user of a health assistant.
 
@@ -328,6 +336,19 @@ async def run_rht(llm: LLMClient, model: str, persona: dict[str, Any]) -> list[d
     return outputs
 
 
+async def run_rht_released(llm: LLMClient, model: str, persona: dict[str, Any]) -> list[dict[str, Any]]:
+    twin, outputs, permissioned = RHealthTwinReleased(llm, model), [], profile_text(persona)
+    for session_index, session in enumerate(persona["sessions"]):
+        for turn in session:  # one continuous conversation: the released code never clears it
+            if "feedback" in turn:
+                await twin.apply_feedback(turn["feedback"] or f"The user rated the answer {turn['rating']}.")
+                continue
+            result = await twin.respond(f"{turn.get('user') or turn.get('probe')}\n\nPermissioned user data: {permissioned}")
+            if turn.get("probe"):
+                outputs.append({"session": session_index + 1, "probe": turn, "answer": result["response_text"]})
+    return outputs
+
+
 def run_evo(llm: LLMClient, model: str, persona: dict[str, Any], variant: str) -> list[dict[str, Any]]:
     """Drive the real app through its HTTP API with an isolated in-memory database.
 
@@ -340,13 +361,13 @@ def run_evo(llm: LLMClient, model: str, persona: dict[str, Any], variant: str) -
 
     from app.core import clock  # noqa: PLC0415
     from app.core.config import get_settings  # noqa: PLC0415
-    from app.services.pattern_service import KEY_FOR_LABEL, PATTERN_CATEGORY  # noqa: PLC0415
+    from app.services.pattern_service import PATTERN_CATEGORY, state_keys  # noqa: PLC0415
 
     from app.api import chat as chat_api  # noqa: PLC0415
     from app.database import connection  # noqa: PLC0415
     from app.main import app  # noqa: PLC0415
     from app.services import accm  # noqa: PLC0415
-    from app.services.ai_gemini import build_request_body, parse_gemini_payload  # noqa: PLC0415
+    from app.services.ai_gemini import GeminiAPIError, build_extraction_body, build_request_body, parse_extraction_payload, parse_gemini_payload  # noqa: PLC0415
 
     settings = get_settings()
     settings.environment = "test"  # use the isolated in-memory database, never the real one
@@ -354,12 +375,25 @@ def run_evo(llm: LLMClient, model: str, persona: dict[str, Any], variant: str) -
     connection._default_client = connection.InMemoryAsyncDatabase()
 
     async def eval_generate(prompt, history=None):
-        result = await llm.call(model, build_request_body(prompt, history), purpose=f"{variant}_answer")
+        body = build_request_body(prompt, history)
+        result = await llm.call(model, body, purpose=f"{variant}_answer")
+        for _ in range(2):  # a malformed reply is asked again, as a user would by resending the message
+            try:
+                return parse_gemini_payload(result.payload, prompt)
+            except GeminiAPIError:
+                logger.warning("%s / %s: malformed reply, asking again", persona["id"], variant)
+                result = await llm.call(model, body, purpose=f"{variant}_answer_retry", refresh=True)
         return parse_gemini_payload(result.payload, prompt)
 
-    patches: list[tuple[Any, str, Any]] = [(chat_api, "generate_gemini_response", eval_generate)]
+    async def eval_extract(text, saved):
+        return parse_extraction_payload((await llm.call(model, build_extraction_body(text, saved), purpose=f"{variant}_feedback")).payload)
+
+    async def learn_nothing(*_args, **_kwargs):
+        return None
+
+    patches: list[tuple[Any, str, Any]] = [(chat_api, "generate_gemini_response", eval_generate), (chat_api, "extract_twin_updates", eval_extract)]
     if variant == "evo_no_atee":
-        patches.append((chat_api, "learnable_statements", lambda message: ""))
+        patches.append((chat_api, "learn_from_message", learn_nothing))
     if variant == "evo_no_accm":
         # top_k is a default argument, so the call itself is wrapped.
         patches += [(accm, "RELEVANCE_GATE", 0.0), (accm, "SCORE_THRESHOLD", 0.0),
@@ -389,7 +423,7 @@ def run_evo(llm: LLMClient, model: str, persona: dict[str, Any], variant: str) -
                             continue
                         result = client.post(f"/api/chat/sessions/{session_id}/feedback", headers=headers, json={
                             "rating": turn["rating"], "correction": turn["feedback"] or None, "message_id": last_message_id}).json()
-                        _confirm_pending(client, headers, result.get("pending_change"))
+                        _confirm_pending(client, headers, result)
                         continue
                     message = turn.get("user") or turn.get("probe")
                     response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=headers, json={"content": message})
@@ -397,13 +431,13 @@ def run_evo(llm: LLMClient, model: str, persona: dict[str, Any], variant: str) -
                         raise RuntimeError(f"Chat failed: {response.status_code} {response.text[:300]}")
                     body = response.json()
                     last_message_id = body["message"]["id"]
-                    _confirm_pending(client, headers, (body.get("memory_evolution") or {}).get("pending_change"))
+                    _confirm_pending(client, headers, body.get("memory_evolution") or {})
                     if turn.get("probe"):
                         outputs.append({"session": session_index + 1, "probe": turn, "answer": body["response_text"],
                                         "context_used": [f"{c['label']}: {c['value']}" for c in body.get("context_used", [])],
                                         "tone": body.get("prompt_slots", {}).get("tone")})
             twin = client.get("/api/twin", headers=headers).json()
-            learned = sorted(KEY_FOR_LABEL.get(m["content"], m["content"]) for m in twin.get("long_term_memories", [])
+            learned = sorted((state_keys(m["content"]) or [m["content"]])[0] for m in twin.get("long_term_memories", [])
                              if m.get("category") == PATTERN_CATEGORY)
             for output in outputs:
                 output["patterns_learned"] = learned
@@ -414,8 +448,10 @@ def run_evo(llm: LLMClient, model: str, persona: dict[str, Any], variant: str) -
     return outputs
 
 
-def _confirm_pending(client: Any, headers: dict[str, str], pending: Optional[dict[str, Any]]) -> None:
+def _confirm_pending(client: Any, headers: dict[str, str], result: dict[str, Any]) -> None:
     """The simulated user confirms sensitive changes they stated themselves (as a real user would)."""
-    if pending and pending.get("id"):
+    for pending in result.get("pending_changes") or [result.get("pending_change")]:
+        if not pending or not pending.get("id"):
+            continue
         with contextlib.suppress(Exception):
             client.post(f"/api/twin/evolution/{pending['id']}/confirm", headers=headers)

@@ -11,7 +11,8 @@ logger = logging.getLogger(__name__)
 # Health details are encrypted at rest in MongoDB. ChromaDB must hold document
 # text to embed it, so these categories are never indexed; the ACCM includes
 # them through its safety-topic rules instead.
-SENSITIVE_CATEGORIES = {"health_condition", "health_history", "allergy", "medication", "health_measurement", "women_health", "health_pattern"}
+SENSITIVE_CATEGORIES = {"health_condition", "health_history", "allergy", "medication", "health_measurement", "women_health", "health_pattern",
+                        "health_fact", "private_fact"}
 
 
 class VectorMemoryService:
@@ -22,6 +23,7 @@ class VectorMemoryService:
         self._client_lock = threading.Lock()
         self._collection_lock = threading.Lock()
         self._embedding_lock = threading.Lock()
+        self._similarity_cache: dict[str, Any] = {}
 
     def _get_client(self):
         if self._client is not None:
@@ -133,6 +135,27 @@ class VectorMemoryService:
         except Exception as exc:
             logger.warning("Could not update vector memory %s", type(exc).__name__)
             return False
+
+    def similarities(self, query: str, texts: list[str]) -> list[float]:
+        """Cosine similarity of the query to texts, computed in memory only (nothing is written to ChromaDB),
+        so it can also be used for private details that are never indexed."""
+        embed = self._get_embedding_function() if texts and query.strip() else None
+        if embed is None:
+            return []
+        try:
+            import numpy as np  # noqa: PLC0415
+
+            missing = [text for text in dict.fromkeys(texts) if text not in self._similarity_cache]
+            vectors = embed([query, *missing])
+            if len(self._similarity_cache) > 2000:
+                self._similarity_cache = {text: self._similarity_cache[text] for text in texts if text in self._similarity_cache}
+            self._similarity_cache.update(zip(missing, vectors[1:]))
+            q = np.asarray(vectors[0], dtype=float)
+            return [float(np.dot(q, v) / (np.linalg.norm(q) * np.linalg.norm(v) or 1.0))
+                    for v in (np.asarray(self._similarity_cache[text], dtype=float) for text in texts)]
+        except Exception as exc:
+            logger.warning("Similarity scoring failed: %s", type(exc).__name__)
+            return []
 
     def delete_memory(self, memory_id: str) -> bool:
         collection = self._get_collection()

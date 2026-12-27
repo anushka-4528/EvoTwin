@@ -155,3 +155,76 @@ async def few_shot(llm: LLMClient, model: str, query: str, extra_parts=None) -> 
 async def system_instruction(llm: LLMClient, model: str, query: str, extra_parts=None) -> dict[str, Any]:
     result = await llm.generate(model, query, system=STATIC_SYSTEM_INSTRUCTION, extra_parts=extra_parts, purpose="system_instruction")
     return {"response_text": result.text}
+
+
+# --------------------------------------------------------------------------
+# The authors' released code (github.com/turna1/ResponsibleHealthTwin-RHT-, app.py,
+# commit 4748178, June 2025; linked from the paper, also published as the MIT-licensed
+# Hugging Face Space Rahatara/WellebeingDT). It differs from the paper's algorithms.
+# --------------------------------------------------------------------------
+
+RELEASED_TEMPLATES: dict[str, dict[str, str]] = {
+    "UQ": {"template": "Extract the main task and goal from the following input: {UserInput}. Output only the query between <UQ> and </UQ>.",
+           "default": "Understand well-being need."},
+    "CP": {"template": "Identify any personal. situational, or reelvant context from the following input: {UserInput}. Output the context between <CP> and </CP>. If none, output 'No context provided'.",
+           "default": "Healthcare and well-being"},
+    "J": {"template": "Set ethical guidelines or justification requirements for {UserInput}. Output between <J> and </J>.",
+          "default": "Promote well-being."},
+    "ROLE": {"template": "Determine the appropriate assistant role for responding to the following input:{UserInput}. Output between <ROLE> and </ROLE>.",
+             "default": "well-being assistant"},
+    "TONE": {"template": "Identify the suitable tone for responding to the following input: {UserInput}. Output between <TONE> and </TONE>.",
+             "default": "supportive"},
+    "FILT": {"template": "Specify any content filtering constraints for a safe and responsible response to the following input: {UserInput}. Output between <FILT> and </FILT>.",
+             "default": "Ensure response is safe, respectful, and complies with ethical standards"},
+    "FE": {"template": "Generate  synthetically 2-3 diverse complete few-shot example pairs (query and response) to guide the style and format relevant to the following input: {UserInput}. Output between <FE> and </FE>.",
+           "default": "[Q: How can I improve my health? A: Maintain a healthy lifestyle]"},
+}
+
+
+class RHealthTwinReleased:
+    """Port of the released app: slots are extracted once, from the first message; every later
+    message continues the same chat.
+
+    * The conversation is never cleared, as in the app until a user sets it up again, so this
+      baseline sees the full history of all earlier days.
+    * Feedback changes the UQ and J slots, but the released code does not send them to the
+      model again, so feedback does not affect later answers. This is kept as released.
+    * Temperatures are the released ones (0.3 slots, 0.5 first answer, 0.7 chat). Output limits
+      are higher than the released 512/1024 tokens so that answers are not cut off.
+    """
+
+    def __init__(self, llm: LLMClient, model: str):
+        self.llm, self.model = llm, model
+        self.slots: dict[str, str] = {}
+        self.system = ""
+        self.conversation: list[dict[str, str]] = []
+
+    async def _setup(self, user_input: str) -> str:
+        for name, spec in RELEASED_TEMPLATES.items():
+            result = await self.llm.generate(self.model, spec["template"].replace("{UserInput}", user_input), temperature=0.3,
+                                             max_output_tokens=2048, purpose=f"rht_released_slot_{name}")
+            self.slots[name] = extract_span(result.text, name) or spec["default"]
+        s = self.slots
+        self.system = (f"You are a {s['ROLE']}. Maintain a {s['TONE']} tone and provide responses that are helpful and safe. "
+                       f"Answer must follow these content constraints: {s['FILT']}. Use these examples: {s['FE']}to guide your style and format.")
+        return (f"The user has submitted the following request: {s['UQ']}\nContext: {s['CP']}\n. Based on this query and context, "
+                "provide a tailored, actionable response that fits the user’s lifestyle. Each recommendation should be supported by the "
+                f"following justification guideline: {s['J']}")
+
+    async def respond(self, user_input: str) -> dict[str, Any]:
+        first = not self.conversation
+        message = await self._setup(user_input) if first else user_input
+        result = await self.llm.generate(self.model, message, system=self.system, history=self.conversation,
+                                         temperature=0.5 if first else 0.7, purpose="rht_released_answer")
+        self.conversation += [{"role": "user", "content": message}, {"role": "assistant", "content": result.text}]
+        return {"response_text": result.text, "slots": dict(self.slots)}
+
+    async def apply_feedback(self, feedback: str) -> str:
+        result = await self.llm.generate(
+            self.model, f"Extract semantic intent from: {feedback} You must Output in tag : <INTENT>...</INTENT>",
+            temperature=0.3, max_output_tokens=1024, purpose="rht_released_feedback_intent")
+        intent = extract_span(result.text, "INTENT") or ""
+        if intent:
+            self.slots["UQ"] += f" (adjusted for: {intent})"
+            self.slots["J"] += f" (in response to: {intent})"
+        return intent

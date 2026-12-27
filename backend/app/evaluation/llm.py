@@ -121,12 +121,12 @@ class LLMClient:
             self.usage[model][key] += value
         return usage
 
-    async def call(self, model: str, body: dict[str, Any], purpose: str = "") -> LLMResult:
-        """Send a raw generateContent body (cached)."""
+    async def call(self, model: str, body: dict[str, Any], purpose: str = "", refresh: bool = False) -> LLMResult:
+        """Send a raw generateContent body (cached; ``refresh`` replaces a cached reply that turned out to be malformed)."""
         key = self._key(model, body)
         with self._db_lock:
             row = self._db.execute("SELECT payload, usage FROM calls WHERE key = ?", (key,)).fetchone()
-        if row:
+        if row and not refresh:
             self.cache_hits += 1
             payload = json.loads(row[0])
             return LLMResult(text=_text(payload), payload=payload, cached=True, usage=json.loads(row[1]))

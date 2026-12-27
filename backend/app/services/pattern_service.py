@@ -86,8 +86,17 @@ async def observe_states(db: Any, user_id: str, text: str, source: str,
     return proposal
 
 
-async def _maybe_propose(db: Any, user_id: str, key: str, now) -> Optional[dict[str, Any]]:
-    label = LABELS[key]
+async def observe_named_state(db: Any, user_id: str, key: str, label: str, source: str) -> Optional[dict[str, Any]]:
+    """Record one day of a state the language model named (no fixed list); same rules as above."""
+    now = clock.utcnow()
+    day = now.date().isoformat()
+    if not await db.state_observations.find_one({"user_id": user_id, "state_key": key, "day": day}):
+        await db.state_observations.insert_one({"user_id": user_id, "state_key": key, "day": day, "source": source, "created_at": now})
+    return await _maybe_propose(db, user_id, key, now, label)
+
+
+async def _maybe_propose(db: Any, user_id: str, key: str, now, label: Optional[str] = None) -> Optional[dict[str, Any]]:
+    label = label or LABELS[key]
     if await db.memories.find_one({"user_id": user_id, "category": PATTERN_CATEGORY, "content": label, "active": True}):
         return None  # already a long-term pattern
 
@@ -144,3 +153,4 @@ async def resolve_pattern(db: Any, user_id: str, event: dict[str, Any], confirme
 async def purge_patterns(db: Any, user_id: str) -> None:
     """Remove raw observations when health consent is withdrawn (patterns are purged as memories)."""
     await db.state_observations.delete_many({"user_id": user_id})
+    await db.concerns.delete_many({"user_id": user_id})

@@ -192,6 +192,7 @@ async def reconcile_vector_index(db: Any, user_id: str) -> None:
 async def delete_memory_categories(db: Any, user_id: str, categories: set[str]) -> None:
     if "health_pattern" in categories:
         await db.state_observations.delete_many({"user_id": user_id})
+        await db.concerns.delete_many({"user_id": user_id})
     async for memory in db.memories.find({"user_id": user_id}):
         if memory.get("category") not in categories:
             continue

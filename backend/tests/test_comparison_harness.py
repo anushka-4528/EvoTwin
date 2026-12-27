@@ -6,7 +6,7 @@ from pathlib import Path
 
 from app.evaluation import rht
 from app.evaluation.llm import LLMClient, LLMResult, parse_json
-from app.evaluation.longitudinal import PERSONAS, balanced_order, judge_group, judge_probe, run_evo, run_rht
+from app.evaluation.longitudinal import PERSONA_SETS, PERSONAS, balanced_order, judge_group, judge_probe, run_evo, run_rht, run_rht_released
 from app.evaluation.metrics import bleu, judge, rouge_l
 from app.evaluation.run_comparison import summarise
 
@@ -22,7 +22,8 @@ class FakeLLM(LLMClient):
         super().__init__(tmp / "cache.sqlite")
         self.requests: list[tuple[str, dict]] = []
 
-    async def call(self, model, body, purpose=""):
+    async def call(self, model, body, purpose="", refresh=False):
+        purpose = purpose.replace("rht_released_", "rht_")
         self.requests.append((purpose, body))
         user_text = body["contents"][-1]["parts"][0]["text"]
         if purpose.startswith("rht_slot_"):
@@ -139,6 +140,39 @@ def test_group_judge_is_blind_balanced_and_maps_scores_back(tmp_path):
         assert {c: s["FS"] for c, s in scores.items()} == {c: i + 1.0 for i, c in enumerate(configs)}
         assert [c["passed"] for c in scores["evohealthtwin"]["checks"]] == [1, 0, 1, 1]
     assert not any(config in prompt for prompt in prompts for config in configs)
+
+
+def test_released_rht_extracts_slots_once_and_keeps_the_whole_history(tmp_path):
+    llm = FakeLLM(tmp_path)
+    outputs = asyncio.run(run_rht_released(llm, "m", PERSONAS[0]))
+    assert len(outputs) == 2
+    assert len([p for p, _ in llm.requests if p.startswith("rht_slot_")]) == 7
+    answers = [body for purpose, body in llm.requests if purpose == "rht_answer"]
+    assert len(answers) == 4 and len(answers[-1]["contents"]) == 7  # 3 earlier turns x 2 + the new message
+    assert "exhausted" in json.dumps(answers[-1])  # day 1 is still visible on day 3
+
+
+def test_malformed_app_reply_is_asked_again(tmp_path):
+    class Flaky(FakeLLM):
+        async def call(self, model, body, purpose="", refresh=False):
+            result = await super().call(model, body, purpose, refresh)
+            return result if refresh else LLMResult(text="", payload=_payload("{}"), cached=False)
+
+    outputs = run_evo(Flaky(tmp_path), "m", PERSONAS[1], "evo_no_atee")
+    assert [o["answer"] for o in outputs] == ["Try a vegetarian lentil wrap."] * 2
+
+
+def test_persona_sets_are_well_formed_and_distinct():
+    kinds = {"respect", "style", "leak", "pattern", "no_false_pattern"}
+    ids = [p["id"] for people in PERSONA_SETS.values() for p in people]
+    assert len(ids) == len(set(ids)) == 16
+    for people in PERSONA_SETS.values():
+        for persona in people:
+            turns = [t for session in persona["sessions"] for t in session]
+            assert any(t.get("probe") for t in turns)
+            for turn in turns:
+                assert len({"user", "probe", "feedback"} & set(turn)) == 1
+                assert all(kind in kinds and text for kind, text in turn.get("checks", []))
 
 
 def test_summary_aggregates_with_confidence_intervals():

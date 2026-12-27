@@ -145,7 +145,7 @@ def test_patterns_are_health_data(monkeypatch):
     observations, patterns, events = asyncio.run(raw_docs())
     assert observations and all(is_encrypted(o["state_key"]) for o in observations)
     assert patterns and all(is_encrypted(m["content"]) for m in patterns)
-    assert events and all(is_encrypted(e["new_value"]) and is_encrypted(e["pattern_key"]) for e in events)
+    assert events and all(is_encrypted(e["new_value"]) and is_encrypted(e.get("pattern_key") or e["proposal"]) for e in events)
 
     # Never written to ChromaDB.
     assert PATTERN_CATEGORY in SENSITIVE_CATEGORIES

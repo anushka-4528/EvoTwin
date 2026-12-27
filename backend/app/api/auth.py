@@ -188,7 +188,7 @@ async def update_me(payload: UserProfileUpdate, current_user: Dict[str, Any] = D
     purge_categories: set[str] = set()
     purge_report_data = False
     if update_data.get("health_consent") == "No":
-        purge_categories.update({"health_history", "health_condition", "allergy", "medical_report_excerpt", "health_pattern"})
+        purge_categories.update({"health_history", "health_condition", "allergy", "medical_report_excerpt", "health_pattern", "health_fact"})
         purge_report_data = True
     if update_data.get("health_measurements_consent") == "No":
         purge_categories.add("health_measurement")
@@ -254,7 +254,7 @@ async def complete_onboarding(payload: OnboardingComplete, current_user: Dict[st
     revoked_categories: set[str] = set()
     purge_report_data = False
     if payload.health_consent != "Yes":
-        revoked_categories.update({"health_history", "health_condition", "allergy", "medical_report_excerpt", "health_pattern"})
+        revoked_categories.update({"health_history", "health_condition", "allergy", "medical_report_excerpt", "health_pattern", "health_fact"})
         purge_report_data = True
     if payload.health_measurements_consent != "Yes":
         revoked_categories.add("health_measurement")

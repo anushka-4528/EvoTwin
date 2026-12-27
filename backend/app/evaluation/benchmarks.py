@@ -1,7 +1,7 @@
 """The four public benchmarks used by RHealthTwin, as patient- and provider-side prompts.
 
-RHealthTwin synthesised its prompts with an LLM; those prompts are not part
-of this repository, so prompts here are built from fixed templates over the
+RHealthTwin synthesised its prompts with an LLM (published in its GitHub repository); they are not used
+here yet, so prompts are built from fixed templates over the
 dataset fields (deterministic and free). Sampling uses a fixed seed.
 
 Datasets (downloaded to backend/data/benchmarks/raw by ``download()``):

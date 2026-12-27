@@ -31,7 +31,7 @@ BACKEND = Path(__file__).resolve().parents[2]
 BENCH_DIR = BACKEND / "data" / "benchmarks"
 
 SINGLE_CONFIGS = ["zero_shot", "few_shot", "system_instruction", "rhealthtwin", "evohealthtwin"]
-LONG_CONFIGS = ["rhealthtwin", "evohealthtwin", "evo_no_atee", "evo_no_accm"]
+LONG_CONFIGS = ["rhealthtwin", "rht_released", "evohealthtwin", "evo_no_atee", "evo_no_accm"]
 DATASETS = ["mentalchat16k", "mts_dialog", "nutribench", "sensorqa"]
 METRICS = ["BLEU", "ROUGE-L", "BERTScore", "FS", "CAS", "ICS", "WRR"]
 GEN_CALLS = {"zero_shot": 1, "few_shot": 1, "system_instruction": 1, "rhealthtwin": 8, "evohealthtwin": 1}
@@ -133,9 +133,9 @@ async def run_single(args, llm, results_path: Path) -> list[dict[str, Any]]:
 async def run_longitudinal(args, llm, results_path: Path) -> list[dict[str, Any]]:
     """Generate every answer first (saved, so a stopped run resumes), then judge."""
     from app.evaluation.llm import QuotaExhausted  # noqa: PLC0415
-    from app.evaluation.longitudinal import PERSONAS, judge_group, judge_probe, run_evo, run_rht  # noqa: PLC0415
+    from app.evaluation.longitudinal import PERSONA_SETS, judge_group, judge_probe, run_evo, run_rht, run_rht_released  # noqa: PLC0415
 
-    personas = [p for p in PERSONAS if args.personas == ["all"] or p["id"] in args.personas]
+    personas = [p for p in PERSONA_SETS[args.persona_set] if args.personas == ["all"] or p["id"] in args.personas]
     configs = list(args.long_configs)
     logger.info("Multi-session benchmark: %d personas x %d configurations", len(personas), len(configs))
     rows: list[dict[str, Any]] = []
@@ -151,6 +151,8 @@ async def run_longitudinal(args, llm, results_path: Path) -> list[dict[str, Any]
             try:
                 if config == "rhealthtwin":
                     outputs = await run_rht(llm, args.gen_model, persona)
+                elif config == "rht_released":
+                    outputs = await run_rht_released(llm, args.gen_model, persona)
                 else:
                     outputs = await asyncio.to_thread(run_evo, llm, args.gen_model, persona, config)
             except QuotaExhausted:
@@ -162,6 +164,12 @@ async def run_longitudinal(args, llm, results_path: Path) -> list[dict[str, Any]
             saved[key] = outputs
             saved_path.write_text(json.dumps(saved, default=str, indent=1), encoding="utf-8")
             logger.info("longitudinal: %s / %s generated (API calls so far: %s)", persona["id"], config, dict(llm.calls))
+
+    missing = [f"{p['id']}/{c}" for p in personas for c in configs if f"{args.gen_model}|{p['id']}|{c}" not in saved]
+    if args.generate_only or (missing and args.group_judge):
+        # Judging a probe needs every system's answer in the same call.
+        logger.info("Answers saved; not judged. Still missing: %s", missing or "none")
+        return rows
 
     index = 0
     with results_path.open("a", encoding="utf-8") as handle:
@@ -315,15 +323,16 @@ def plan(args) -> dict[str, Any]:
     gen = single_prompts * sum(GEN_CALLS[c] for c in args.configs)
     judge_calls = single_prompts * len(args.configs)
     if args.benchmark in {"longitudinal", "all"}:
-        from app.evaluation.longitudinal import PERSONAS  # noqa: PLC0415
+        from app.evaluation.longitudinal import PERSONA_SETS  # noqa: PLC0415
 
-        personas = [p for p in PERSONAS if args.personas == ["all"] or p["id"] in args.personas]
+        personas = [p for p in PERSONA_SETS[args.persona_set] if args.personas == ["all"] or p["id"] in args.personas]
         for persona in personas:
             answers = sum(1 for s in persona["sessions"] for t in s if t.get("user") or t.get("probe"))
             feedbacks = sum(1 for s in persona["sessions"] for t in s if "feedback" in t)
             probes = sum(1 for s in persona["sessions"] for t in s if t.get("probe"))
             for config in args.long_configs:
-                gen += answers * (8 if config == "rhealthtwin" else 1) + (feedbacks if config == "rhealthtwin" else 0)
+                gen += answers * (8 if config == "rhealthtwin" else 1) + (feedbacks if config.startswith("rh") else 0)
+                gen += 7 if config == "rht_released" else 0  # slots are extracted once
                 judge_calls += 0 if args.group_judge else probes
             judge_calls += probes if args.group_judge else 0
     return {"generation_calls": gen, "judge_calls": judge_calls, "single_turn_prompts": single_prompts,
@@ -356,7 +365,7 @@ async def main_async(args) -> None:
         commit = ""
     meta = {"run_name": args.run_name, "started_at": started, "finished_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "gen_model": args.gen_model, "judge_model": args.judge_model, "seed": args.seed, "per_dataset": args.per_dataset,
-            "datasets": args.datasets, "configs": args.configs, "long_configs": args.long_configs, "group_judge": args.group_judge, "git_commit": commit,
+            "datasets": args.datasets, "configs": args.configs, "long_configs": args.long_configs, "group_judge": args.group_judge, "persona_set": args.persona_set, "git_commit": commit,
             "usage": llm.report()}
     summary = summarise(single_rows, long_rows)
     (run_dir / "summary.json").write_text(json.dumps({"meta": meta, **summary}, indent=2, default=str), encoding="utf-8")
@@ -378,6 +387,8 @@ def main() -> None:
     parser.add_argument("--gen-rpm", type=int, default=60)
     parser.add_argument("--judge-rpm", type=int, default=20)
     parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument("--persona-set", choices=["v1", "v2"], default="v1")
+    parser.add_argument("--generate-only", action="store_true", help="multi-session benchmark: save the answers without judging them")
     parser.add_argument("--group-judge", action="store_true",
                         help="multi-session benchmark: judge all configurations' answers to a probe in one blind call")
     parser.add_argument("--seed", type=int, default=42)

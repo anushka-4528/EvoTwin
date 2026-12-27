@@ -26,14 +26,15 @@ USER_HEALTH_FIELDS = {
 ENCRYPTED_FIELDS: dict[str, set[str]] = {
     "users": USER_HEALTH_FIELDS,
     "digital_twins": {"profile"},
-    "memories": {"content"},
+    "memories": {"content", "relevant_when", "said", "concern"},
     "medical_reports": {"candidates"},
     "messages": {"content", "context_used", "context_profile", "rpe_trace", "prompt_slots"},
     "context_profiles": {"query", "sections", "excluded", "conflicts"},
     "feedback": {"correction"},
     "memory_updates": {"memory_value"},
-    "twin_history": {"summary", "new_value", "old_value", "pattern_key"},
+    "twin_history": {"summary", "new_value", "old_value", "pattern_key", "proposal"},
     "state_observations": {"state_key"},
+    "concerns": {"name", "advice", "trend"},
     "health_logs": {"notes"},
 }
 

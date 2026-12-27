@@ -13,12 +13,14 @@ from app.database.connection import get_db
 from app.schemas.chat import ChatFeedbackCreate, ChatMessageCreate, ChatResponse, ChatSessionCreate, ChatSessionOut
 from app.services.accm import construct_context
 from app.services.ai_demo import demo_chat_response
-from app.services.ai_gemini import GeminiAPIError, generate_gemini_response
-from app.services.atee import classify_feedback, evolve_twin, learnable_statements
+from app.services.ai_gemini import GeminiAPIError, extract_twin_updates, generate_gemini_response
+from app.services.atee import apply_understood_updates, classify_feedback, evolve_twin, learnable_statements
+from app.services.concern_service import concerns_prompt, mark_asked, open_concerns
 from app.services.audit import record_system_event
 from app.services.memory_service import list_memories, run_vector_operation
 from app.services.knowledge_retrieval import retrieve_guidelines
 from app.services.rpe import build_responsible_prompt, detect_red_flags
+from app.services.understanding import parse_updates
 from app.services.vector_service import vector_memory_service
 
 router = APIRouter(prefix="/chat", tags=["chat"])
@@ -53,7 +55,7 @@ def response_confidence(profile: Any, prompt: Any, live_model: bool) -> float:
     return round(min(1.0, score), 2)
 
 
-async def _semantic_hits(user_id: str, query: str) -> Optional[list[dict[str, Any]]]:
+async def _semantic_hits(user_id: str, query: str, memories: list[dict[str, Any]]) -> Optional[list[dict[str, Any]]]:
     """FR7: embedding similarity between the query and the user's memories in ChromaDB.
 
     Returns None when semantic retrieval is off or unavailable, so the ACCM
@@ -61,8 +63,32 @@ async def _semantic_hits(user_id: str, query: str) -> Optional[list[dict[str, An
     """
     if get_settings().semantic_backend.lower() != "chroma":
         return None
-    hits = await run_vector_operation(vector_memory_service.semantic_search, user_id, query, 25)
+    hits = await run_vector_operation(vector_memory_service.semantic_search, user_id, query, 25) or []
+    # Facts understood from free text are matched by what they mean and when they matter. Private
+    # and health facts are not in ChromaDB, so their similarity is computed in memory.
+    facts = [memory for memory in memories if memory.get("understood")]
+    texts = [f"{memory['content']}. {memory.get('relevant_when') or ''}".strip() for memory in facts]
+    scores = await run_vector_operation(vector_memory_service.similarities, query, texts) or []
+    hits = [*hits, *({"memory_id": memory["id"], "semantic_similarity": score} for memory, score in zip(facts, scores))]
     return hits or None
+
+
+async def learn_from_message(db: Any, user_id: str, message: str, response: dict[str, Any], message_id: str) -> Optional[dict[str, Any]]:
+    """ATEE: learn what the user revealed about themselves in this message.
+
+    The model reports it, in its own words, in the same reply as the answer. The rules are
+    used only when there is no such report (offline demo mode).
+    """
+    updates = parse_updates(response.get("twin_updates"), message)
+    if updates is not None:
+        if not updates:
+            return None
+        return await apply_understood_updates(db, user_id, updates, "neutral", f"message:{message_id}", None, "chat_message",
+                                              advice="; ".join(response.get("recommendations") or []))
+    statements = learnable_statements(message)
+    if not statements:
+        return None
+    return await process_user_statement(db, user_id, statements, "neutral", f"message:{message_id}", None, source="chat_message")
 
 
 async def process_user_statement(db: Any, user_id: str, correction: str, rating: str, feedback_id: str,
@@ -214,21 +240,24 @@ async def send_message(session_id: str, payload: ChatMessageCreate, current_user
             break
     conversation.reverse()
 
+    long_term = await list_memories(user_id, "long_term")
+    session_notes = await list_memories(user_id, "session")
     # 2. ACCM: discover, validate, rank and structure the relevant context.
     profile = construct_context(
         payload.content,
         user,
         latest_log,
-        await list_memories(user_id, "long_term"),
-        await list_memories(user_id, "session"),
+        long_term,
+        session_notes,
         conversation,
-        semantic_hits=await _semantic_hits(user_id, payload.content),
+        semantic_hits=await _semantic_hits(user_id, payload.content, [*long_term, *session_notes]),
         user_id=user_id,
     )
     # 3. RPE: build the responsible system instruction and user prompt.
     urgent = bool(detect_red_flags(payload.content)) and "self-harm" not in detect_red_flags(payload.content)
     grounding = await run_vector_operation(retrieve_guidelines, payload.content, set(profile.query_topics), urgent)
-    prompt = build_responsible_prompt(payload.content, profile, grounding)
+    concerns = await open_concerns(db, user)
+    prompt = build_responsible_prompt(payload.content, profile, grounding, concerns_prompt(concerns))
 
     # 4. Generate the answer.
     settings = get_settings()
@@ -271,12 +300,12 @@ async def send_message(session_id: str, payload: ChatMessageCreate, current_user
     })
     await db.chat_sessions.update_one({"_id": session_object_id, "user_id": user_id}, {"$set": {"updated_at": datetime.utcnow()}})
 
-    # 5. ATEE: learn persistent facts or explicit temporary states the user stated in this message.
+    if not prompt.slots.risk_flags and not settings.demo_mode:
+        await mark_asked(db, concerns)
+    # 5. ATEE: learn from this message. Nothing is stored from a message about self-harm.
     memory_evolution = None
-    statements = learnable_statements(payload.content)
-    if statements:
-        memory_evolution = await process_user_statement(db, user_id, statements, "neutral", f"message:{message_id}", None,
-                                                        source="chat_message")
+    if "self-harm" not in prompt.slots.risk_flags:
+        memory_evolution = await learn_from_message(db, user_id, payload.content, response, message_id)
 
     return ChatResponse(
         message={"id": message_id, "role": "assistant", "content": response["response_text"], "created_at": assistant_created_at,
@@ -332,5 +361,18 @@ async def submit_feedback(
         "created_at": datetime.utcnow(),
     })
 
-    result = await process_user_statement(db, user_id, correction, payload.rating, str(feedback.inserted_id), rated_message)
+    updates = None
+    if correction and not get_settings().demo_mode and "self-harm" not in detect_red_flags(correction):
+        saved = [f"{item.get('label')}: {item.get('value')}" for item in (rated_message or {}).get("context_used") or []]
+        user = await db.users.find_one({"_id": _object_id(user_id, "User not found")}) or {}
+        saved += [f"Problem mentioned recently: {concern['name']}" for concern in await open_concerns(db, user)] if user else []
+        try:
+            updates = parse_updates(await extract_twin_updates(correction, saved), correction)
+        except GeminiAPIError as exc:
+            logger.warning("Feedback could not be read by the model, using rules: %s", exc)
+    if updates is not None:
+        result = await apply_understood_updates(db, user_id, updates, payload.rating, str(feedback.inserted_id), rated_message,
+                                                "chat_feedback", correction)
+    else:
+        result = await process_user_statement(db, user_id, correction, payload.rating, str(feedback.inserted_id), rated_message)
     return {"status": "recorded", "feedback_id": str(feedback.inserted_id), **result}

@@ -68,6 +68,8 @@ type ChatAnswer = {
     pending_change?: PendingTwinChange | null
     memory_type?: string | null
     clarification_required?: string | null
+    followed_concerns?: string[]
+    summary?: string
   } | null
 }
 type HealthLog = {
@@ -661,6 +663,9 @@ const memoryCategoryNames: Record<string, string> = {
   symptom: 'Health concern',
   current_feedback: 'Your note',
   health_pattern: 'Recurring pattern',
+  personal_fact: 'About you',
+  private_fact: 'About you (private)',
+  health_fact: 'Health detail',
 }
 
 function memoryCategoryLabel(category: string) {
@@ -787,6 +792,7 @@ function ChatPage() {
       if (evolution?.pending_change) setPendingChange(evolution.pending_change)
       setFeedbackMessage(evolution?.clarification_required
         ?? (evolution?.pending_change ? 'This persistent or sensitive change needs your confirmation before it is saved.'
+          : evolution?.followed_concerns?.length ? evolution.summary ?? ''
           : evolution?.applied_changes.length
             ? `Saved from your message: ${evolution.applied_changes.map((change) => change.description ?? change.activity).join(' ')}`
             : ''))
@@ -844,7 +850,8 @@ function ChatPage() {
     try {
       await apiRequest<{ status: string }>(`/twin/evolution/${pendingChange.id}/${action}`, { method: 'POST' })
       setFeedbackMessage(action === 'confirm' ? 'Your confirmed profile change was saved.' : 'The proposed profile change was declined.')
-      setPendingChange(null)
+      const remaining = await apiRequest<PendingTwinChange[]>('/twin/evolution/pending')
+      setPendingChange(remaining[0] ?? null)
     } catch (resolveError) {
       setFeedbackMessage(resolveError instanceof Error ? resolveError.message : 'Unable to update this proposed change.')
     }
@@ -934,7 +941,7 @@ function ChatPage() {
               {feedbackMessage && <p className="feedback-message" role="status">{feedbackMessage}</p>}
               {pendingChange && (
                 <div className="response-feedback-actions">
-                  <p>{pendingChange.category === 'health_pattern' ? 'Save this as a recurring pattern?' : `Proposed ${pendingChange.category.replaceAll('_', ' ')} update:`} <strong>{pendingChange.value}</strong>{pendingChange.reason ? ` (${pendingChange.reason})` : ''}</p>
+                  <p>{pendingChange.category === 'health_pattern' ? 'Save this as a recurring pattern?' : `Save to your twin? ${memoryCategoryLabel(pendingChange.category)}:`} <strong>{pendingChange.value}</strong>{pendingChange.reason ? ` (${pendingChange.reason})` : ''}</p>
                   <button type="button" className="primary-btn" onClick={() => void resolvePendingChange('confirm')}>Confirm change</button>
                   <button type="button" className="ghost-btn" onClick={() => void resolvePendingChange('reject')}>Decline</button>
                 </div>

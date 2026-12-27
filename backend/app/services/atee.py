@@ -17,7 +17,7 @@ benefits from it. The feedback loop has six steps (Fig. 3, section 8):
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
@@ -25,6 +25,7 @@ from bson import ObjectId
 from bson.errors import InvalidId
 from fastapi import HTTPException
 
+from app.services.concern_service import record_concern
 from app.services.memory_service import create_memory, sync_vector_index_entry
 from app.services.pattern_service import PATTERN_CATEGORY, observe_states, resolve_pattern, state_keys
 from app.services.semantic import detect_topics
@@ -83,12 +84,16 @@ KINDS: dict[str, tuple[str, str, float, Optional[str]]] = {
     "communication": ("communication_preference", "long_term", 0.7, None),
     "state": ("state", "session", 0.55, None),
     "note": ("current_feedback", "session", 0.5, None),
+    "fact": ("personal_fact", "long_term", 0.7, None),  # free text; category depends on sensitivity
 }
 OPPOSITE = {"preferred_activities": "avoided_activities", "avoided_activities": "preferred_activities",
             "preference": "dislike", "dislike": "preference"}
 PROFILE_OPPOSITE = {"preferred_activities": "avoided_activities", "avoided_activities": "preferred_activities"}
-SAFETY_CATEGORIES = {"allergy", "health_condition", "medication", "women_health", "health_measurement", "health_pattern"}
-HEALTH_CATEGORIES = {"allergy"}
+SAFETY_CATEGORIES = {"allergy", "health_condition", "medication", "women_health", "health_measurement", "health_pattern",
+                     "health_fact"}
+HEALTH_CATEGORIES = {"allergy", "health_fact"}
+# Free-text facts of these categories are saved only after the user confirms.
+CONFIRM_CATEGORIES = {"health_fact": "This is a health detail", "private_fact": "This is a private detail"}
 SESSION_TTL = timedelta(hours=24)
 
 
@@ -103,6 +108,15 @@ class FeedbackSignal:
     profile_field: Optional[str]
     clause: str
     negate: bool = False
+    # Set for updates the model understood from free text (app.services.understanding).
+    topics: list[str] = field(default_factory=list)
+    relevant_when: str = ""
+    limits: bool = False
+    expires_days: Optional[int] = None
+    replaces: Optional[str] = None
+    concern: Optional[str] = None  # the problem this message is about, named by the model
+    status: str = "new"
+    understood: bool = False
 
 
 def _tidy(value: str) -> str:
@@ -374,7 +388,7 @@ async def resolve_evolution_change(
     if not event:
         raise HTTPException(status_code=404, detail="Proposed change not found")
 
-    if event.get("category") == PATTERN_CATEGORY:
+    if event.get("category") == PATTERN_CATEGORY and event.get("pattern_key"):
         return await resolve_pattern(db, user_id, event, confirmed)
 
     now = datetime.utcnow()
@@ -386,6 +400,9 @@ async def resolve_evolution_change(
             "summary": "A proposed profile change was declined.",
         }})
         return {"status": "rejected"}
+
+    if event.get("proposal"):
+        return await _resolve_understood_change(db, user_id, event)
 
     field = event["category"]
     operation = event.get("operation", "add")
@@ -487,10 +504,12 @@ def _roots(text: str) -> list[str]:
     return roots
 
 
-def _same(a: str, b: str) -> bool:
+def _same(a: str, b: str, exact: bool = False) -> bool:
     a, b = a.casefold().strip(), b.casefold().strip()
     if _roots(a) and _roots(a) == _roots(b):
         return True
+    if exact:  # free-text facts: "Has a kitchen" is not "Has a kitchen at work only"
+        return a == b
     return a == b or (len(a) > 3 and len(b) > 3 and (a in b or b in a))
 
 
@@ -514,6 +533,18 @@ async def _apply_signal(db: Any, user: dict[str, Any], signal: FeedbackSignal, m
 
     def profile_list(field: str) -> list[str]:
         return profile_updates.setdefault(field, list(user.get(field) or []))
+
+    if signal.replaces and not signal.negate:
+        await _retire(db, user, signal.replaces, memories, profile_updates, context, keep=signal.value)
+
+    if signal.understood and signal.negate:
+        targets = [signal.value] + ([signal.replaces] if signal.replaces else [])
+        removed = 0
+        for target in targets:
+            removed += await _retire(db, user, target, memories, profile_updates, context, exact=signal.kind == "fact")
+        if removed:
+            changes.append({"action": "archived", "description": f"Removed “{signal.replaces or signal.value}” from your saved details."})
+        return changes
 
     if signal.negate:
         for memory in memories:
@@ -548,7 +579,7 @@ async def _apply_signal(db: Any, user: dict[str, Any], signal: FeedbackSignal, m
 
     existing = next((m for m in memories if m.get("active") and m.get("memory_type") == signal.memory_type
                      and m.get("category", "").rstrip("s") == signal.category.rstrip("s")
-                     and _same(m.get("content", ""), signal.value)), None)
+                     and _same(m.get("content", ""), signal.value, exact=signal.kind == "fact")), None)
     if existing:
         confidence = min(1.0, float(existing.get("confidence", 0.5)) + 0.1)
         importance = max(float(existing.get("importance", 0.5)), signal.importance)
@@ -560,9 +591,13 @@ async def _apply_signal(db: Any, user: dict[str, Any], signal: FeedbackSignal, m
             "user_id": context["user_id"], "category": signal.category, "content": signal.value,
             "memory_type": signal.memory_type, "source": "assistant_feedback", "confidence": signal.confidence,
             "importance": signal.importance, "active": True, "created_at": now, "updated_at": now,
-            "expires_at": now + SESSION_TTL if signal.memory_type == "session" else None,
+            "expires_at": now + (SESSION_TTL if signal.memory_type == "session" else timedelta(days=signal.expires_days))
+            if signal.memory_type == "session" or signal.expires_days else None,
             "feedback_id": context["feedback_id"],
         }
+        if signal.understood:
+            doc.update({"topics": signal.topics, "relevant_when": signal.relevant_when, "limits": signal.limits, "understood": True,
+                        "said": signal.clause[:200], "concern": signal.concern})
         result = await db.memories.insert_one(doc)
         memories.append({**doc, "_id": result.inserted_id})
         await _log_update(db, context, signal.category, signal.value, signal.memory_type, "added")
@@ -571,9 +606,121 @@ async def _apply_signal(db: Any, user: dict[str, Any], signal: FeedbackSignal, m
     return changes
 
 
+REPLACEABLE_FIELDS = ("preferred_activities", "avoided_activities", "exercise_preferences", "dietary_preferences", "goals", "allergies")
+
+
+async def _retire(db: Any, user: dict[str, Any], text: str, memories: list[dict[str, Any]], profile_updates: dict[str, list[str]],
+                  context: dict[str, Any], *, exact: bool = True, keep: str = "") -> int:
+    """Archive a saved detail that is no longer true. Protected details reach this only after confirmation."""
+    text, removed = text.split(": ", 1)[-1], 0  # the context shows details as "Label: value"
+    for memory in memories:
+        content = memory.get("content", "")
+        if memory.get("active") and _same(content, text, exact) and not (keep and _same(content, keep, True)):
+            await db.memories.update_one({"_id": memory["_id"]}, {"$set": {
+                "active": False, "updated_at": context["now"], "vector_sync_status": "pending_delete"}})
+            memory["active"] = False
+            await _log_update(db, context, memory.get("category", ""), content, memory.get("memory_type", "long_term"), "archived")
+            removed += 1
+    for name in REPLACEABLE_FIELDS:
+        current = profile_updates.get(name, list(user.get(name) or []))
+        remaining = [item for item in current if not _same(item, text, exact) or (keep and _same(item, keep, True))]
+        if len(remaining) != len(current):
+            profile_updates[name] = remaining
+            removed += 1
+    return removed
+
+
+# ------------------------------------------------ updates understood by the model -----
+def _confirmation_reason(signal: FeedbackSignal, user: dict[str, Any], memories: list[dict[str, Any]]) -> Optional[str]:
+    """Why the user must confirm this update first, or None when it can be applied directly."""
+    if signal.memory_type == "session":
+        return None  # expires within a day
+    if not signal.negate and signal.category in CONFIRM_CATEGORIES:
+        return f"{CONFIRM_CATEGORIES[signal.category]}, so it is saved only if you agree."
+    exact = signal.kind == "fact"
+    outdated = [(signal.replaces or "").split(": ", 1)[-1]] + ([signal.value] if signal.negate else [])
+    for text in filter(None, outdated):
+        if any(_same(str(item), text, exact) for item in user.get("allergies") or []) or any(
+                memory.get("category") in SAFETY_CATEGORIES | {"private_fact"} and _same(memory.get("content", ""), text, exact)
+                for memory in memories):
+            return "This changes a protected detail."
+    if signal.negate:
+        return None
+    if signal.kind == "diet" and any(not _same(str(item), signal.value) for item in user.get("dietary_preferences") or []):
+        return "This differs from the diet you saved."
+    opposite = PROFILE_OPPOSITE.get(signal.profile_field or "")
+    if opposite and any(_same(str(item), signal.value) for item in user.get(opposite) or []):
+        return "This conflicts with an activity you saved before."
+    return None
+
+
+async def apply_understood_updates(db: Any, user_id: str, signals: list[FeedbackSignal], rating: str, feedback_id: str,
+                                   rated_message: Optional[dict[str, Any]], source: str, correction: str = "",
+                                   advice: str = "") -> dict[str, Any]:
+    """Save what may be saved now and turn the rest into changes the user must confirm."""
+    user = await db.users.find_one({"_id": ObjectId(user_id)}) or {}
+    memories = await _active_memories(db, user_id)
+    followed: list[str] = []
+    patterns: list[dict[str, Any]] = []
+    for signal in signals:
+        if not signal.concern or not user:
+            continue
+        text, proposal = await record_concern(db, user, signal.concern, signal.status, advice, source)
+        followed += [text] if text else []
+        patterns += [proposal] if proposal else []
+        for memory in memories:  # newer news replaces the earlier note about the same problem
+            if memory.get("active") and str(memory.get("concern") or "").casefold() == signal.concern.casefold():
+                await db.memories.update_one({"_id": memory["_id"]}, {"$set": {"active": False, "updated_at": datetime.utcnow()}})
+                memory["active"] = False
+        if signal.status == "gone":  # a confirmed pattern is protected: ask before removing it
+            signals = [*signals, *(replace(signal, category=PATTERN_CATEGORY, value=memory["content"], memory_type="long_term", kind="fact",
+                                           negate=True, concern=None, replaces=None) for memory in memories
+                                   if memory.get("category") == PATTERN_CATEGORY and _same(memory["content"], f"Recurring {signal.concern}", True))]
+    signals = [signal for signal in signals if not (signal.concern and signal.status == "gone")]
+    shares_health = str(user.get("health_consent") or "").casefold() != "no"
+    direct: list[FeedbackSignal] = []
+    pending: list[dict[str, Any]] = []
+    for signal in signals:
+        reason = _confirmation_reason(signal, user, memories)
+        if not reason or (signal.category in HEALTH_CATEGORIES and not shares_health):
+            direct.append(signal)  # evolve_twin reports health details it may not save
+            continue
+        value = f"Remove: {signal.value}" if signal.negate else signal.value
+        already = [event async for event in db.twin_history.find({
+            "user_id": user_id, "event_type": "evolution_proposed", "status": "pending", "category": signal.category})
+            if event.get("new_value") == value]
+        if already or any(_same(m.get("content", ""), signal.value, True) and m.get("category") == signal.category for m in memories
+                          if not signal.negate):
+            continue
+        inserted = await db.twin_history.insert_one({
+            "user_id": user_id, "event_type": "evolution_proposed", "status": "pending", "category": signal.category,
+            "operation": "remove" if signal.negate else "add", "new_value": value, "proposal": asdict(signal), "reason": reason,
+            "source": source, "confidence": signal.confidence, "created_at": datetime.utcnow(),
+            "confirmation_required": True, "confirmation_received": False})
+        pending.append({"id": str(inserted.inserted_id), "category": signal.category, "value": value, "reason": reason})
+    result = await evolve_twin(db, user_id, rating, correction, feedback_id, rated_message, signals=direct, noted=bool(pending))
+    pending += patterns
+    if followed:
+        others = [change["description"] for change in result["applied_changes"] if not change.get("concern")]
+        result["summary"] = " ".join([*(f"{text}." for text in followed), *others])
+    result["followed_concerns"] = followed
+    return {**result, "classification": "understood", "pending_change": pending[0] if pending else None,
+            "pending_changes": pending, "clarification_required": None}
+
+
+async def _resolve_understood_change(db: Any, user_id: str, event: dict[str, Any]) -> dict[str, Any]:
+    known = {item.name for item in fields(FeedbackSignal)}
+    signal = FeedbackSignal(**{key: value for key, value in event["proposal"].items() if key in known})
+    result = await evolve_twin(db, user_id, "neutral", "", f"confirmed:{event['_id']}", signals=[signal])
+    await db.twin_history.update_one({"_id": event["_id"]}, {"$set": {
+        "status": "confirmed", "confirmation_received": True, "resolved_at": datetime.utcnow(),
+        "version_after": result["twin_version"], "summary": "Your confirmed profile change was saved."}})
+    return {"status": "confirmed", "memory_type": "long_term", "version": result["twin_version"]}
+
+
 def _describe(signal: FeedbackSignal, action: str) -> str:
     verb = "Confirmed" if action == "reinforced" else "Saved"
-    where = "for today" if signal.memory_type == "session" else "for future answers"
+    where = "for today" if signal.memory_type == "session" else f"for the next {signal.expires_days} days" if signal.expires_days else "for future answers"
     labels = {
         "allergy": f"{verb} your allergy: {signal.value}",
         "diet": f"{verb} your diet: {signal.value}",
@@ -587,6 +734,7 @@ def _describe(signal: FeedbackSignal, action: str) -> str:
         "communication": f"{verb} how you like answers: {signal.value}",
         "state": f"{verb} how things are: {signal.value}",
         "note": f"{verb} your note",
+        "fact": f"{verb}: {signal.value}",
     }
     return f"{labels.get(signal.kind, verb)} ({where})."
 
@@ -611,7 +759,7 @@ async def _reinforce_used_context(db: Any, user_id: str, rated_message: Optional
                 "confidence": round(min(1.0, float(memory.get("confidence", 0.5)) + 0.05), 3), "updated_at": context["now"]}})
             await _log_update(db, context, memory["category"], memory.get("content", ""), memory.get("memory_type", "long_term"), "reinforced_by_rating")
             adjusted += 1
-        elif not had_signals and memory.get("category") not in SAFETY_CATEGORIES:
+        elif not had_signals and memory.get("category") not in SAFETY_CATEGORIES and not memory.get("limits"):
             # Unhelpful answer with no explanation: the context it relied on is
             # weighted down a little. Safety-relevant facts are never weakened.
             await db.memories.update_one({"_id": memory["_id"]}, {"$set": {
@@ -622,8 +770,12 @@ async def _reinforce_used_context(db: Any, user_id: str, rated_message: Optional
 
 
 async def evolve_twin(db: Any, user_id: str, rating: str, correction: str, feedback_id: str,
-                      rated_message: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    """Run the full ATEE loop for one piece of feedback."""
+                      rated_message: Optional[dict[str, Any]] = None, *, signals: Optional[list[FeedbackSignal]] = None,
+                      noted: bool = False) -> dict[str, Any]:
+    """Run the full ATEE loop for one piece of feedback.
+
+    ``signals`` are updates already understood by the model; without them the text is analysed by rules.
+    """
     try:
         user_object_id = ObjectId(user_id)
     except InvalidId as exc:
@@ -634,13 +786,17 @@ async def evolve_twin(db: Any, user_id: str, rating: str, correction: str, feedb
 
     now = datetime.utcnow()
     context = {"user_id": user_id, "feedback_id": feedback_id, "now": now}
-    signals = classify_and_score(analyse_feedback(correction), rating) if correction else []
+    if signals is None:
+        signals = classify_and_score(analyse_feedback(correction), rating) if correction else []
+    elif rating == "not_helpful":
+        for signal in signals:
+            signal.importance = round(min(1.0, signal.importance + 0.1), 2)
 
     skipped: list[str] = []
     if str(user.get("health_consent") or "").casefold() == "no":
         skipped = [s.value for s in signals if s.category in HEALTH_CATEGORIES]
         signals = [s for s in signals if s.category not in HEALTH_CATEGORIES]
-    if correction and not signals and not skipped:
+    if correction and not signals and not skipped and not noted:
         signals = [FeedbackSignal(kind="note", category="current_feedback", value=correction[:500], memory_type="session",
                                   importance=0.5, confidence=0.6, profile_field=None, clause=correction)]
 
@@ -651,9 +807,9 @@ async def evolve_twin(db: Any, user_id: str, rating: str, correction: str, feedb
     for signal in signals:
         for change in await _apply_signal(db, user, signal, memories, profile_updates, context):
             applied.append({**asdict(signal), **change, "activity": signal.value})
-        if signal.memory_type == "session":
+        if signal.memory_type == "session" and not signal.understood:  # understood states are followed as concerns
             # A temporary state seen on enough different days becomes a pattern proposal.
-            proposal = await observe_states(db, user_id, signal.clause, "feedback" if rating != "neutral" else "chat", user)
+            proposal = await observe_states(db, user_id, f"{signal.clause}. {signal.value}", "feedback" if rating != "neutral" else "chat", user)
             pattern_proposal = pattern_proposal or proposal
 
     if profile_updates:

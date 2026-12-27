@@ -40,6 +40,7 @@ SECTION_TITLES = {
     "interaction": "Interaction preferences",
 }
 SECTION_ORDER = list(SECTION_TITLES)
+FACT_KEYS = {"personal_fact", "private_fact", "health_fact"}  # free-text facts understood by the ATEE
 
 PLACEHOLDER_VALUES = {"", "none", "n/a", "na", "null", "prefer not to say", "no", "unknown"}
 
@@ -91,6 +92,9 @@ class ContextItem:
     memory_id: Optional[str] = None
     safety_critical: bool = False
     values: list[str] = field(default_factory=list)
+    learned: bool = False  # understood from free text by the ATEE
+    limits: bool = False  # suggestions must respect it
+    said: str = ""  # the user's own words, kept so that a summary cannot lose their meaning
     consent_scope: Optional[str] = None  # health | measurements | women_health
     relevance: float = 0.0
     recency: float = 1.0
@@ -104,6 +108,11 @@ class ContextItem:
     @property
     def text(self) -> str:
         return f"{self.label}: {self.value}"
+
+    @property
+    def explained(self) -> str:
+        """The value as the prompt shows it."""
+        return f'{self.value} (in their words: "{self.said}")' if self.learned and self.said and self.key in FACT_KEYS else self.value
 
     def set_values(self, values: list[str]) -> None:
         self.values = values
@@ -163,7 +172,7 @@ class ContextProfile:
 
     def to_prompt_dict(self) -> dict[str, list[dict[str, str]]]:
         return {
-            title: [{"label": item.label, "value": item.value} for item in items]
+            title: [{"label": item.label, "value": item.explained} for item in items]
             for title, items in self.sections().items()
         }
 
@@ -228,6 +237,10 @@ MEMORY_CATEGORIES: dict[str, tuple[str, str, str, set[str], float, bool, Optiona
     "health_measurement": ("health_measurement", "medical", "Health measurement", {"activity", "symptom"}, 0.6, False, "measurements"),
     "women_health": ("women_health", "medical", "Women's health", {"symptom", "nutrition", "activity"}, 0.7, False, "women_health"),
     "health_pattern": ("health_pattern", "medical", "Recurring pattern", {"symptom", "sleep", "stress", "activity"}, 0.85, True, "health"),
+    # Free-text facts the ATEE understood; their topics come from the fact itself, not from this table.
+    "personal_fact": ("personal_fact", "personal", "About you", set(), 0.6, False, None),
+    "private_fact": ("private_fact", "personal", "About you", set(), 0.6, False, None),
+    "health_fact": ("health_fact", "medical", "Health detail", set(), 0.8, True, "health"),
     "communication_preference": ("communication_preference", "interaction", "How you like answers", {ALL_TOPICS}, 0.7, False, None),
     "mood": ("mood", "session", "How you feel", {"stress"}, 0.6, False, None),
     "symptom": ("symptom", "session", "Health concern", {"symptom"}, 0.8, True, None),
@@ -294,7 +307,9 @@ def _discover_memories(memories: Iterable[dict[str, Any]], layer: str) -> list[C
         item = ContextItem(
             label=label, value=content, key=key, section=section, layer=layer,
             source="session memory" if layer == "session" else "long-term memory",
-            topics=set(topics) | detect_topics(content),
+            topics=set(topics) | detect_topics(content) | set(memory.get("topics") or ()),
+            learned=bool(memory.get("understood")), limits=bool(memory.get("limits")),
+            said=_clean(memory.get("said")),
             importance=max(float(memory.get("importance", 0.5)), importance_floor if memory.get("source") != "assistant_feedback" else 0.0),
             confidence=float(memory.get("confidence", 0.5)),
             updated_at=memory.get("updated_at") or memory.get("created_at"),
@@ -454,6 +469,13 @@ def _relevance(item: ContextItem, query: str, query_topics: set[str], semantic: 
         calibrated = max(0.0, min(1.0, (semantic - SEMANTIC_FLOOR) / SEMANTIC_SPAN))
         candidates.append((calibrated, "semantically similar to your question"))
     safety_shared = shared & SAFETY_TOPICS.get(item.key, set()) if item.safety_critical else set()
+    if item.learned and shared:
+        # The topics were judged for this very fact, so breadth does not make it less specific.
+        candidates.append((1.0 if item.limits else 0.75, f"{'limits what suits you' if item.limits else 'something you told me'}: {', '.join(sorted(shared))}"))
+    if item.learned and item.limits and not is_small_talk(query):
+        # A limit can matter in ways its topics do not show (fasting for a workout, money for a dinner),
+        # and missing one costs more than including it. Ranking and top-k still decide between many.
+        candidates.append((0.65, "a limit to keep in mind"))
     if safety_shared:
         candidates.append((1.0, f"safety-relevant for {', '.join(sorted(safety_shared))}"))
     elif shared:
