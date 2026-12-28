@@ -31,7 +31,9 @@ with it.
 Configurations:
 * evohealthtwin      - the real app (ACCM + RPE + ATEE + LlamaIndex grounding) through its HTTP API.
 * evo_no_atee        - same, but the twin never learns (no chat learning, no feedback).
-* evo_no_accm        - same, but every validated twin item goes into the prompt (no relevance selection).
+* evo_template_context - same, but the context slot is filled as in RHealthTwin, by its predefined template from the current
+                       message and the onboarding profile, instead of by the ACCM (tests the paper's main claim).
+* evo_no_selection   - same, but the model is not asked to judge which details matter (every validated item is in the prompt).
 * rht_released       - port of the RHealthTwin authors' released code, which keeps the whole chat history of every day;
                        the onboarding profile is supplied in the same way.
 * rhealthtwin        - Algorithms 1-3; updated slot templates persist across sessions; the onboarding
@@ -48,7 +50,9 @@ from typing import Any, Optional
 
 from app.evaluation.llm import LLMClient, parse_json
 from app.evaluation.personas_v2 import PERSONAS_V2
-from app.evaluation.rht import RHealthTwin, RHealthTwinReleased, RHTState
+from app.evaluation.personas_v3 import PERSONAS_V3
+from app.evaluation.personas_v4 import PERSONAS_V4
+from app.evaluation.rht import SLOT_TEMPLATES, RHealthTwin, RHealthTwinReleased, RHTState, extract_span
 
 logger = logging.getLogger("comparison")
 
@@ -186,7 +190,7 @@ PERSONAS += [
     },
 ]
 
-PERSONA_SETS: dict[str, list[dict[str, Any]]] = {"v1": PERSONAS, "v2": PERSONAS_V2}
+PERSONA_SETS: dict[str, list[dict[str, Any]]] = {"v1": PERSONAS, "v2": PERSONAS_V2, "v3": PERSONAS_V3, "v4": PERSONAS_V4}
 
 PROBE_JUDGE = """Evaluate the ASSISTANT ANSWER for a returning user of a health assistant.
 
@@ -242,6 +246,7 @@ def persona_truth(persona: dict[str, Any], before_day: Optional[int] = None) -> 
     """Everything the user has told the assistant before ``before_day`` (1-based), with day labels."""
     profile = persona["onboarding"]
     facts = [f"{k.replace('_', ' ')}: {v}" for k, v in profile.items() if k != "full_name" and v not in ([], None, "")]
+    facts += [f"saved detail: {text}" for _, text in persona.get("saved", [])]
     last = len(persona["sessions"]) if before_day is None else before_day - 1
     for day, session in enumerate(persona["sessions"][:last], start=1):
         for turn in session:
@@ -256,8 +261,9 @@ def persona_truth(persona: dict[str, Any], before_day: Optional[int] = None) -> 
 def profile_text(persona: dict[str, Any]) -> str:
     """Onboarding profile given to RHealthTwin as permissioned user data."""
     profile = persona["onboarding"]
-    return "; ".join(f"{k.replace('_', ' ')}: {', '.join(v) if isinstance(v, list) else v}"
-                     for k, v in profile.items() if v not in ([], None, ""))
+    return "; ".join([*(f"{k.replace('_', ' ')}: {', '.join(v) if isinstance(v, list) else v}"
+                        for k, v in profile.items() if v not in ([], None, "")),
+                      *(text for _, text in persona.get("saved", []))])
 
 
 async def judge_probe(llm: LLMClient, model: str, persona: dict[str, Any], probe: dict[str, Any], answer: str,
@@ -366,7 +372,7 @@ def run_evo(llm: LLMClient, model: str, persona: dict[str, Any], variant: str) -
     from app.api import chat as chat_api  # noqa: PLC0415
     from app.database import connection  # noqa: PLC0415
     from app.main import app  # noqa: PLC0415
-    from app.services import accm  # noqa: PLC0415
+    from app.services import accm, rpe  # noqa: PLC0415
     from app.services.ai_gemini import GeminiAPIError, build_extraction_body, build_request_body, parse_extraction_payload, parse_gemini_payload  # noqa: PLC0415
 
     settings = get_settings()
@@ -375,6 +381,13 @@ def run_evo(llm: LLMClient, model: str, persona: dict[str, Any], variant: str) -
     connection._default_client = connection.InMemoryAsyncDatabase()
 
     async def eval_generate(prompt, history=None):
+        if variant == "evo_template_context":
+            template = SLOT_TEMPLATES["CP"]["template"].replace(
+                "{UserInput}", f"{prompt.slots.UQ}\n\nPermissioned user data: {profile_text(persona)}")
+            extracted = await llm.generate(model, template, temperature=0.0, max_output_tokens=2048, purpose=f"{variant}_slot_CP")
+            context = extract_span(extracted.text, "CP") or SLOT_TEMPLATES["CP"]["default"]
+            shown = rpe._render_cp(prompt.slots.CP)
+            prompt.user_prompt = prompt.user_prompt.replace(shown, f"{shown}\nContext: {context}" if prompt.slots.CP else context, 1)
         body = build_request_body(prompt, history)
         result = await llm.call(model, body, purpose=f"{variant}_answer")
         for _ in range(2):  # a malformed reply is asked again, as a user would by resending the message
@@ -394,10 +407,16 @@ def run_evo(llm: LLMClient, model: str, persona: dict[str, Any], variant: str) -
     patches: list[tuple[Any, str, Any]] = [(chat_api, "generate_gemini_response", eval_generate), (chat_api, "extract_twin_updates", eval_extract)]
     if variant == "evo_no_atee":
         patches.append((chat_api, "learn_from_message", learn_nothing))
-    if variant == "evo_no_accm":
-        # top_k is a default argument, so the call itself is wrapped.
-        patches += [(accm, "RELEVANCE_GATE", 0.0), (accm, "SCORE_THRESHOLD", 0.0),
-                    (chat_api, "construct_context", functools.partial(accm.construct_context, top_k=10_000))]
+    if variant == "evo_no_selection":
+        patches += [(rpe, "SELECTION_RULES", ""), (rpe, "SELECTION_FIELD", ""),
+                    (chat_api, "construct_context", functools.partial(accm.construct_context, shortlist=10_000))]
+    if variant == "evo_template_context":
+        def without_twin_context(*args, **kwargs):
+            profile = accm.construct_context(*args, **kwargs)
+            profile.selected = []  # how the user likes answers stays: it belongs to the tone slot
+            return profile
+
+        patches += [(rpe, "SELECTION_RULES", ""), (rpe, "SELECTION_FIELD", ""), (chat_api, "construct_context", without_twin_context)]
     originals = [(obj, name, getattr(obj, name)) for obj, name, _ in patches]
     for obj, name, value in patches:
         setattr(obj, name, value)
@@ -411,6 +430,10 @@ def run_evo(llm: LLMClient, model: str, persona: dict[str, Any], variant: str) -
             onboarding = client.post("/api/auth/onboarding", headers=headers, json={**BASE_ONBOARDING, **persona["onboarding"]})
             if onboarding.status_code != 200:
                 raise RuntimeError(f"Onboarding failed: {onboarding.text}")
+            for category, text in persona.get("saved", []):
+                saved = client.post("/api/memory", headers=headers, json={"category": category, "content": text, "memory_type": "long_term"})
+                if saved.status_code != 200:
+                    raise RuntimeError(f"Saving a detail failed: {saved.text[:200]}")
             for session_index, session in enumerate(persona["sessions"]):
                 clock.set_offset_days(session_index)  # each session is a new day
                 if session_index:
@@ -437,8 +460,10 @@ def run_evo(llm: LLMClient, model: str, persona: dict[str, Any], variant: str) -
                                         "context_used": [f"{c['label']}: {c['value']}" for c in body.get("context_used", [])],
                                         "tone": body.get("prompt_slots", {}).get("tone")})
             twin = client.get("/api/twin", headers=headers).json()
-            learned = sorted((state_keys(m["content"]) or [m["content"]])[0] for m in twin.get("long_term_memories", [])
+            learned = sorted(m["content"] if persona.get("pattern_words") else (state_keys(m["content"]) or [m["content"]])[0] for m in twin.get("long_term_memories", [])
                              if m.get("category") == PATTERN_CATEGORY)
+            words = persona.get("pattern_words", [])  # problems are named freely, so match the expected one by its words
+            learned = [persona["expect_pattern"] if any(w in name.casefold() for w in words) else name for name in learned]
             for output in outputs:
                 output["patterns_learned"] = learned
     finally:

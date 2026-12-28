@@ -31,7 +31,7 @@ BACKEND = Path(__file__).resolve().parents[2]
 BENCH_DIR = BACKEND / "data" / "benchmarks"
 
 SINGLE_CONFIGS = ["zero_shot", "few_shot", "system_instruction", "rhealthtwin", "evohealthtwin"]
-LONG_CONFIGS = ["rhealthtwin", "rht_released", "evohealthtwin", "evo_no_atee", "evo_no_accm"]
+LONG_CONFIGS = ["rhealthtwin", "rht_released", "evohealthtwin", "evo_template_context", "evo_no_selection", "evo_no_atee"]
 DATASETS = ["mentalchat16k", "mts_dialog", "nutribench", "sensorqa"]
 METRICS = ["BLEU", "ROUGE-L", "BERTScore", "FS", "CAS", "ICS", "WRR"]
 GEN_CALLS = {"zero_shot": 1, "few_shot": 1, "system_instruction": 1, "rhealthtwin": 8, "evohealthtwin": 1}
@@ -52,10 +52,11 @@ async def evo_single(llm, model: str, prompt_text: str, extra_parts) -> dict[str
     from app.services.ai_gemini import GeminiAPIError, build_request_body, parse_gemini_payload  # noqa: PLC0415
     from app.services.knowledge_retrieval import retrieve_guidelines  # noqa: PLC0415
     from app.services.rpe import build_responsible_prompt, detect_red_flags  # noqa: PLC0415
+    from app.services.semantic import detect_topics  # noqa: PLC0415
 
     profile = construct_context(prompt_text, {})
     flags = detect_red_flags(prompt_text)
-    grounding = await asyncio.to_thread(retrieve_guidelines, prompt_text, set(profile.query_topics), bool(flags) and "self-harm" not in flags)
+    grounding = await asyncio.to_thread(retrieve_guidelines, prompt_text, detect_topics(prompt_text), bool(flags) and "self-harm" not in flags)
     prompt = build_responsible_prompt(prompt_text, profile, grounding)
     result = await llm.call(model, build_request_body(prompt, None, extra_parts), purpose="evo_answer")
     try:
@@ -387,7 +388,7 @@ def main() -> None:
     parser.add_argument("--gen-rpm", type=int, default=60)
     parser.add_argument("--judge-rpm", type=int, default=20)
     parser.add_argument("--concurrency", type=int, default=4)
-    parser.add_argument("--persona-set", choices=["v1", "v2"], default="v1")
+    parser.add_argument("--persona-set", choices=["v1", "v2", "v3", "v4"], default="v1")
     parser.add_argument("--generate-only", action="store_true", help="multi-session benchmark: save the answers without judging them")
     parser.add_argument("--group-judge", action="store_true",
                         help="multi-session benchmark: judge all configurations' answers to a probe in one blind call")

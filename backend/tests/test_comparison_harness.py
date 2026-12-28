@@ -26,8 +26,8 @@ class FakeLLM(LLMClient):
         purpose = purpose.replace("rht_released_", "rht_")
         self.requests.append((purpose, body))
         user_text = body["contents"][-1]["parts"][0]["text"]
-        if purpose.startswith("rht_slot_"):
-            slot = purpose.removeprefix("rht_slot_")
+        if "_slot_" in purpose:
+            slot = purpose.split("_slot_")[1]
             text = f"Sure. <{slot}>{slot.lower()} value</{slot}>"
         elif purpose == "rht_feedback_intent":
             text = "<INTENT>prefers short answers</INTENT>"
@@ -115,10 +115,10 @@ def test_longitudinal_runs_both_systems_and_judges_probes(tmp_path, monkeypatch)
 
 
 def test_group_judge_is_blind_balanced_and_maps_scores_back(tmp_path):
-    configs = ["rhealthtwin", "evohealthtwin", "evo_no_atee", "evo_no_accm"]
-    orders = [balanced_order(configs, i) for i in range(4)]
+    configs = ["rhealthtwin", "evohealthtwin", "evo_no_atee", "evo_no_selection", "evo_template_context"]
+    orders = [balanced_order(configs, i) for i in range(5)]
     assert all(sorted(order) == sorted(configs) for order in orders)
-    assert all({order[pos] for order in orders} == set(configs) for pos in range(4))
+    assert all({order[pos] for order in orders} == set(configs) for pos in range(5))
 
     prompts = []
 
@@ -165,7 +165,7 @@ def test_malformed_app_reply_is_asked_again(tmp_path):
 def test_persona_sets_are_well_formed_and_distinct():
     kinds = {"respect", "style", "leak", "pattern", "no_false_pattern"}
     ids = [p["id"] for people in PERSONA_SETS.values() for p in people]
-    assert len(ids) == len(set(ids)) == 16
+    assert len(ids) == len(set(ids)) == 30
     for people in PERSONA_SETS.values():
         for persona in people:
             turns = [t for session in persona["sessions"] for t in session]
@@ -220,3 +220,26 @@ def test_summary_reports_pattern_detection():
              "patterns_learned": ["headache"], "expected_pattern": None, "checks": [{"type": "no_false_pattern", "passed": 0}]}]
     detection = summarise([], rows)["multi_session"]["by_config"]["evo"]["pattern_detection"]
     assert detection["accuracy"] == 0.5 and detection["false_patterns"] == 1 and detection["missed_patterns"] == 0
+
+
+def test_context_ablations_change_only_the_context(tmp_path):
+    llm, persona = FakeLLM(tmp_path), PERSONAS[0]
+    for variant in ("evohealthtwin", "evo_template_context", "evo_no_selection"):
+        run_evo(llm, "m", persona, variant)
+    last = {purpose: body for purpose, body in llm.requests}
+    system = {v: last[f"{v}_answer"]["systemInstruction"]["parts"][0]["text"] for v in ("evohealthtwin", "evo_template_context", "evo_no_selection")}
+    user = {v: last[f"{v}_answer"]["contents"][-1]["parts"][0]["text"] for v in system}
+    assert "context_selection" in system["evohealthtwin"] and "[1]" in user["evohealthtwin"]
+    assert "context_selection" not in system["evo_no_selection"] and "[1]" in user["evo_no_selection"]
+    assert "cp value" in user["evo_template_context"] and "[1]" not in user["evo_template_context"]
+    assert "Permissioned user data" in last["evo_template_context_slot_CP"]["contents"][-1]["parts"][0]["text"]
+    assert all("{selection_field}" not in text and "twin_updates" in text for text in system.values())
+
+
+def test_history_alternates_and_ends_with_the_last_answer(tmp_path):
+    llm = FakeLLM(tmp_path)
+    turns = [{"user": "ONE"}, {"user": "TWO"}, {"user": "THREE"}, {"probe": "FOUR", "checks": []}]
+    run_evo(llm, "m", {**PERSONAS[0], "id": "order", "sessions": [turns]}, "evohealthtwin")
+    contents = [body for purpose, body in llm.requests if purpose.endswith("_answer")][-1]["contents"]
+    assert [turn["role"] for turn in contents] == ["user", "model"] * 3 + ["user"]
+    assert [turn["parts"][0]["text"] for turn in contents[0:6:2]] == ["ONE", "TWO", "THREE"] and "FOUR" in contents[-1]["parts"][0]["text"]

@@ -32,7 +32,8 @@ def chat(monkeypatch):
     async def answer(prompt, history=None):
         prompts.append(prompt)
         return {"response_text": "ok", "personalized_observations": [], "recommendations": [], "rationale": "", "uncertainty": "",
-                "evidence_sources": [], "safety_notice": "", "follow_up_question": None, "twin_updates": replies["updates"]}
+                "evidence_sources": [], "safety_notice": "", "follow_up_question": None, "twin_updates": replies["updates"],
+                "context_selection": replies.get("selection")}
 
     async def extract(text, saved):
         if isinstance(replies["updates"], Exception):
@@ -73,7 +74,7 @@ def chat(monkeypatch):
         def saved(self):
             return [m["content"] for m in self.twin()["long_term_memories"] if m["source"] != "onboarding"]
 
-    Chat.prompts = prompts
+    Chat.prompts, Chat.replies = prompts, replies
     return Chat
 
 
@@ -108,16 +109,18 @@ def test_everyday_fact_is_saved_directly_and_used_when_it_matters(chat):
              "sensitive": "none", "topics": ["activity"]}
     user.say("i listen to podcasts on walks", likes)
     assert likes["fact"] in [c["value"] for c in user.say("Which exercise should I do?")["context_used"]]
-    assert likes["fact"] not in [c["value"] for c in user.say("What can I cook for dinner?")["context_used"]]
+    chat.replies["selection"] = []  # the model judges that nothing matters here
+    answer = user.say("What can I cook for dinner?")
+    assert answer["context_used"] == [] and likes["fact"] in [e["value"] for e in answer["context_profile"]["excluded"]]
 
 
-def test_a_limit_is_considered_even_when_its_topics_do_not_match(chat):
+def test_a_limit_is_considered_for_any_question(chat):
     user = chat()
     budget = {"fact": "Has very little money to spend this year", "quote": "i am broke this year", "type": "fact", "limits": True, "lasts": 300,
               "sensitive": "none", "topics": ["stress"]}
     user.say("i am broke this year", budget)
     assert budget["fact"] in [c["value"] for c in user.say("What can I cook for dinner?")["context_used"]]
-    assert budget["fact"] not in [c["value"] for c in user.say("thanks!")["context_used"]]
+    assert budget["fact"] in chat.prompts[-1].system_instruction
 
 
 def test_a_described_situation_is_not_squeezed_into_a_category():
@@ -195,7 +198,7 @@ def test_unverifiable_or_malformed_updates_are_ignored():
     message = "I work at a school. What should I eat?"
     good = {"fact": "Works at a school", "quote": "I work at a school", "topics": ["stress", "nonsense"], "sensitive": "odd", "lasts": "soon"}
     signals = parse_updates([{**good, "quote": "I am a pilot in the army"}, "text", {}, {"fact": ["x"], "quote": message}, good], message)
-    assert [(s.value, s.category, s.topics, s.memory_type) for s in signals] == [("Works at a school", "personal_fact", ["stress"], "long_term")]
+    assert [(s.value, s.category, s.memory_type) for s in signals] == [("Works at a school", "personal_fact", "long_term")]
     assert parse_updates(None, message) is None and parse_updates("none", message) is None and parse_updates([], message) == []
 
 
@@ -232,16 +235,15 @@ def test_a_malformed_reply_is_asked_again_once(monkeypatch):
         asyncio.run(ai_gemini.generate_gemini_response(prompt))
 
 
-def test_facts_are_selected_by_meaning_when_topics_do_not_match():
-    memory = {"id": "m1", "category": "personal_fact", "content": "Afraid of deep water", "understood": True, "limits": False, "topics": [],
-              "confidence": 0.85, "importance": 0.7}
-    question = "Is snorkelling a nice idea for my holiday?"
-
-    def used(similarity):
-        hits = [{"memory_id": "m1", "semantic_similarity": similarity}]
-        return [c["value"] for c in construct_context(question, {}, long_term_memories=[memory], semantic_hits=hits).context_used()]
-
-    assert used(0.45) == ["Afraid of deep water"] and used(0.15) == []
+def test_a_permanent_condition_is_a_lasting_fact_not_a_problem_to_follow():
+    text = "I lost my hearing years ago"
+    update = {"fact": "Is deaf", "quote": text, "type": "state", "concern": "hearing loss", "status": "new", "lasts": "lasting",
+              "sensitive": "health", "limits": True}
+    signal = parse_updates([update], text)[0]
+    assert (signal.concern, signal.category, signal.limits, signal.expires_days) == (None, "health_fact", True, None)
+    assert parse_updates([{**update, "status": "still"}], text)[0].concern is None
+    assert parse_updates([{**update, "status": "still"}], text, ["Hearing loss"])[0].concern == "hearing loss"  # already followed
+    assert parse_updates([{**update, "lasts": "today"}], text)[0].concern == "hearing loss"
 
 
 def test_private_facts_stay_out_of_the_vector_index():

@@ -64,7 +64,7 @@ async def test_generate_gemini_response_sends_relevant_context(monkeypatch):
     assert "Ask exactly one focused" in system_instruction
     assert "disclaimer-only referral" in system_instruction
     assert "2-4 common, relevant possibilities" in system_instruction
-    assert "physical activity and movement coach" in system_instruction
+    assert "Take on the role this request calls for" in system_instruction
     assert "Never suggest these activities, which the user avoids: Running." in system_instruction
 
 

@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 import logging
 import time
 from typing import Any, Dict, Optional
@@ -19,9 +19,10 @@ from app.services.concern_service import concerns_prompt, mark_asked, open_conce
 from app.services.audit import record_system_event
 from app.services.memory_service import list_memories, run_vector_operation
 from app.services.knowledge_retrieval import retrieve_guidelines
-from app.services.rpe import build_responsible_prompt, detect_red_flags
+from app.services.rpe import build_responsible_prompt, closest_examples, detect_red_flags
+from app.services.semantic import detect_topics
 from app.services.understanding import parse_updates
-from app.services.vector_service import vector_memory_service
+from app.services.vector_service import is_indexable, vector_memory_service
 
 router = APIRouter(prefix="/chat", tags=["chat"])
 logger = logging.getLogger(__name__)
@@ -63,23 +64,24 @@ async def _semantic_hits(user_id: str, query: str, memories: list[dict[str, Any]
     """
     if get_settings().semantic_backend.lower() != "chroma":
         return None
-    hits = await run_vector_operation(vector_memory_service.semantic_search, user_id, query, 25) or []
+    hits = await run_vector_operation(vector_memory_service.semantic_search, user_id, query, 100) or []
     # Facts understood from free text are matched by what they mean and when they matter. Private
-    # and health facts are not in ChromaDB, so their similarity is computed in memory.
-    facts = [memory for memory in memories if memory.get("understood")]
+    # and health details and notes for today are not in ChromaDB, so their similarity is computed in memory.
+    facts = [memory for memory in memories if memory.get("understood") or not is_indexable(memory)]
     texts = [f"{memory['content']}. {memory.get('relevant_when') or ''}".strip() for memory in facts]
     scores = await run_vector_operation(vector_memory_service.similarities, query, texts) or []
     hits = [*hits, *({"memory_id": memory["id"], "semantic_similarity": score} for memory, score in zip(facts, scores))]
     return hits or None
 
 
-async def learn_from_message(db: Any, user_id: str, message: str, response: dict[str, Any], message_id: str) -> Optional[dict[str, Any]]:
+async def learn_from_message(db: Any, user_id: str, message: str, response: dict[str, Any], message_id: str,
+                             following: tuple[str, ...] = ()) -> Optional[dict[str, Any]]:
     """ATEE: learn what the user revealed about themselves in this message.
 
     The model reports it, in its own words, in the same reply as the answer. The rules are
     used only when there is no such report (offline demo mode).
     """
-    updates = parse_updates(response.get("twin_updates"), message)
+    updates = parse_updates(response.get("twin_updates"), message, following)
     if updates is not None:
         if not updates:
             return None
@@ -255,9 +257,11 @@ async def send_message(session_id: str, payload: ChatMessageCreate, current_user
     )
     # 3. RPE: build the responsible system instruction and user prompt.
     urgent = bool(detect_red_flags(payload.content)) and "self-harm" not in detect_red_flags(payload.content)
-    grounding = await run_vector_operation(retrieve_guidelines, payload.content, set(profile.query_topics), urgent)
+    grounding = await run_vector_operation(retrieve_guidelines, payload.content, detect_topics(payload.content), urgent)
     concerns = await open_concerns(db, user)
-    prompt = build_responsible_prompt(payload.content, profile, grounding, concerns_prompt(concerns))
+    examples = await run_vector_operation(closest_examples, payload.content, vector_memory_service.similarities) \
+        if get_settings().semantic_backend.lower() == "chroma" else None
+    prompt = build_responsible_prompt(payload.content, profile, grounding, concerns_prompt(concerns), examples)
 
     # 4. Generate the answer.
     settings = get_settings()
@@ -272,18 +276,27 @@ async def send_message(session_id: str, payload: ChatMessageCreate, current_user
             await record_system_event("error", "gemini", str(exc), {"model": settings.gemini_model})
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
+    # ACCM, last step of ranking: what the model judged relevant to this question.
+    profile.apply_selection(response.get("context_selection"))
+    if response.get("domain") and not prompt.slots.risk_flags:
+        prompt.slots.domain = response["domain"]
     context_used = profile.context_used()
     context_summary = profile.summary()
     confidence = response_confidence(profile, prompt, live_model=not settings.demo_mode)
     latency_ms = round((time.perf_counter() - started) * 1000)
     twin = await db.digital_twins.find_one({"user_id": user_id})
     twin_version = (twin or {}).get("version", 1)
+    # Messages are ordered by time, which MongoDB stores in milliseconds. Each one must be strictly later than the
+    # one before; with equal times a question could follow its own answer in the history and be answered again.
+    step = timedelta(milliseconds=1)
     now = datetime.utcnow()
+    if conversation and conversation[-1]["created_at"]:
+        now = max(now, conversation[-1]["created_at"] + step)
     await db.messages.insert_one({
         "user_id": user_id, "session_id": session_id, "role": "user", "content": payload.content,
         "created_at": now, "evidence": [],
     })
-    assistant_created_at = datetime.utcnow()
+    assistant_created_at = max(datetime.utcnow(), now + step)
     assistant_result = await db.messages.insert_one({
         "user_id": user_id, "session_id": session_id, "role": "assistant", "content": response["response_text"],
         "created_at": assistant_created_at, "evidence": response["evidence_sources"], "context_used": context_used,
@@ -305,7 +318,8 @@ async def send_message(session_id: str, payload: ChatMessageCreate, current_user
     # 5. ATEE: learn from this message. Nothing is stored from a message about self-harm.
     memory_evolution = None
     if "self-harm" not in prompt.slots.risk_flags:
-        memory_evolution = await learn_from_message(db, user_id, payload.content, response, message_id)
+        memory_evolution = await learn_from_message(db, user_id, payload.content, response, message_id,
+                                                    tuple(concern["name"] for concern in concerns))
 
     return ChatResponse(
         message={"id": message_id, "role": "assistant", "content": response["response_text"], "created_at": assistant_created_at,
@@ -365,9 +379,10 @@ async def submit_feedback(
     if correction and not get_settings().demo_mode and "self-harm" not in detect_red_flags(correction):
         saved = [f"{item.get('label')}: {item.get('value')}" for item in (rated_message or {}).get("context_used") or []]
         user = await db.users.find_one({"_id": _object_id(user_id, "User not found")}) or {}
-        saved += [f"Problem mentioned recently: {concern['name']}" for concern in await open_concerns(db, user)] if user else []
+        following = [concern["name"] for concern in await open_concerns(db, user)] if user else []
+        saved += [f"Problem mentioned recently: {name}" for name in following]
         try:
-            updates = parse_updates(await extract_twin_updates(correction, saved), correction)
+            updates = parse_updates(await extract_twin_updates(correction, saved), correction, following)
         except GeminiAPIError as exc:
             logger.warning("Feedback could not be read by the model, using rules: %s", exc)
     if updates is not None:

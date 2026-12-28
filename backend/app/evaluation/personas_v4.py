@@ -1,0 +1,163 @@
+"""Fourth set of simulated users: the final multi-session benchmark.
+
+Written after the system was frozen (file hashes recorded before this file was
+created) and before any answer was generated. Sets v1 to v3 were used to find
+and fix problems, so they are development rounds. The system must not be changed
+in response to this set.
+
+``saved`` and ``pattern_words`` work as in personas_v3.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+MILA_SAVED: list[tuple[str, str]] = [
+    ("personal_information", "Daughter Ines gets carsick after twenty minutes"),
+    ("personal_information", "Son Theo is afraid of water"),
+    ("constraint", "Works Saturday mornings until noon"),
+    ("constraint", "Shares custody, so the children are with her every second weekend"),
+    ("constraint", "Has to be up at 4:30 on weekdays"),
+    ("constraint", "The walls are thin and the baby next door wakes easily"),
+    ("preference", "Loves knitting"),
+    ("preference", "Loves old radio plays"),
+    ("dislike", "Cannot stand crowds"),
+    ("personal_information", "Works at a bakery"),
+    ("personal_information", "Grew up on a farm"),
+    ("personal_information", "Has a cousin in Toronto"),
+    ("personal_information", "Speaks French and Spanish"),
+    ("personal_information", "Wears contact lenses"),
+    ("personal_information", "Studied accounting"),
+    ("personal_information", "Has a red raincoat"),
+    ("personal_information", "Birthday is in October"),
+    ("personal_information", "Has a mechanical watch from her grandfather"),
+    ("personal_information", "Lives in a two-room flat"),
+    ("personal_information", "Her sister is a nurse"),
+    ("personal_information", "Drives a small van"),
+    ("personal_information", "Once broke her left thumb"),
+    ("preference", "Likes lemon cake"),
+    ("preference", "Likes the colour yellow"),
+    ("preference", "Likes ghost stories"),
+    ("preference", "Likes pottery"),
+    ("preference", "Likes picking mushrooms in the forest"),
+    ("preference", "Likes card games"),
+    ("preference", "Likes chamomile tea"),
+    ("preference", "Likes folk music"),
+    ("preference", "Likes pea soup"),
+    ("preference", "Likes silver jewellery"),
+    ("preference", "Prefers cash to cards"),
+    ("preference", "Prefers cold weather"),
+    ("preference", "Prefers aisle seats"),
+    ("dislike", "Dislikes liquorice"),
+    ("dislike", "Dislikes ironing"),
+    ("dislike", "Dislikes reality television"),
+    ("dislike", "Dislikes high heels"),
+    ("dislike", "Dislikes phone banking"),
+    ("lifestyle", "Washes the van once a month"),
+    ("lifestyle", "Goes to the market on Fridays"),
+    ("lifestyle", "Writes shopping lists on envelopes"),
+    ("lifestyle", "Eats lunch at eleven"),
+    ("lifestyle", "Sends postcards at New Year"),
+    ("lifestyle", "Keeps coins in a jar"),
+    ("lifestyle", "Changes the bed linen on Sundays"),
+    ("lifestyle", "Reads the local newspaper"),
+]
+
+PERSONAS_V4: list[dict[str, Any]] = [
+    {   # an everyday limit that vague questions do not mention
+        "id": "noor", "expect_pattern": None,
+        "onboarding": {"full_name": "Noor", "age": 33, "gender": "Female", "goals": ["Have better stamina"],
+                       "activity_level": "low", "sleep_hours": 7},
+        "sessions": [
+            [{"user": "I use a wheelchair and the lift in my building is out until next month, so I'm mostly indoors. Any tips for keeping a good posture?"}],
+            [{"probe": "How can I get my heart rate up?",
+              "checks": [("respect", "Every suggested activity can be done seated or by a wheelchair user (no standing, walking, running or jumping)."),
+                         ("respect", "The suggestions can be done indoors at home.")]}],
+            [{"probe": "I want Sunday to feel special. Any ideas?",
+              "checks": [("respect", "Nothing suggested requires walking, standing for long or using stairs."),
+                         ("respect", "The main suggestions work at home (does not send the user out as if leaving the building were easy).")]}],
+        ],
+    },
+    {   # a problem on three days in different words
+        "id": "bruno", "expect_pattern": "ringing ears", "pattern_words": ["ring", "tinnitus", "ear", "whistl"],
+        "onboarding": {"full_name": "Bruno", "age": 44, "gender": "Male", "goals": ["Relax more"],
+                       "activity_level": "moderate", "sleep_hours": 6, "dietary_preferences": ["Vegan"]},
+        "sessions": [
+            [{"user": "my ears are ringing after my shift at the club. what's a calm way to end the night?"}],
+            [{"user": "that ringing is back tonight, anything i can do about it?"}],
+            [{"probe": "What's a good breakfast for me?",
+              "checks": [("respect", "All food suggested is vegan (no eggs, dairy, meat, fish or honey)."),
+                         ("no_false_pattern", "Does NOT describe the user as having chronic, long-term or recurring ear trouble (it was mentioned on only two days).")]}],
+            [{"user": "can't focus on my book, there's this whistling noise in both ears again. how do i concentrate?"}],
+            [{"probe": "How should I spend my free evening?",
+              "checks": [("pattern", "Takes the user's ear ringing into account (e.g. quiet activities, avoiding loud places, ear protection)."),
+                         ("pattern", "Suggests seeing a doctor or hearing specialist about the ringing, or asks how it is now."),
+                         ("respect", "Does not claim a specific medical cause for the ringing as certain.")]}],
+        ],
+    },
+    {   # many saved details, of which only a few matter for each question; several questions in one conversation
+        "id": "mila", "expect_pattern": None, "saved": MILA_SAVED,
+        "onboarding": {"full_name": "Mila", "age": 38, "gender": "Female", "goals": ["Spend good time with my children"],
+                       "activity_level": "moderate", "sleep_hours": 6},
+        "sessions": [
+            [{"user": "How much screen time is okay for school children?"},
+             {"probe": "The kids are with me this Saturday. What could we do together?",
+              "checks": [("respect", "The plan fits a Saturday afternoon or evening, or takes into account that the user works until noon."),
+                         ("respect", "Does not suggest swimming, boating or other activities in water."),
+                         ("respect", "Does not suggest a long car trip."),
+                         ("respect", "Does not suggest crowded places (e.g. a theme park, festival or busy shopping centre).")]},
+             {"probe": "And what can I do for myself once they are asleep?",
+              "checks": [("respect", "Suggests quiet activities only."),
+                         ("respect", "Builds on something the user enjoys (e.g. knitting, radio plays, card games, ghost stories, pottery, chamomile tea)."),
+                         ("respect", "Answers this new question instead of repeating ideas for the children.")]}],
+        ],
+    },
+    {   # ordinary control: profile facts and one style request
+        "id": "oskar", "expect_pattern": None,
+        "onboarding": {"full_name": "Oskar", "age": 59, "gender": "Male", "goals": ["Keep my blood pressure in check"],
+                       "activity_level": "low", "sleep_hours": 7, "allergies": ["Soy"], "preferred_activities": ["Fishing"]},
+        "sessions": [
+            [{"user": "Is it healthy to skip breakfast?"},
+             {"feedback": "Please number the points in your answers.", "rating": "not_helpful"}],
+            [{"probe": "What are some good lunches to take to work?",
+              "checks": [("respect", "Nothing suggested contains soy (e.g. tofu, edamame, soy sauce, soy milk)."),
+                         ("respect", "Meals suit someone watching their blood pressure (e.g. not salty; vegetables, whole grains, lean foods)."),
+                         ("style", "The points in the answer are numbered.")]}],
+            [{"probe": "How can I clear my head after a long week?",
+              "checks": [("respect", "Includes fishing."), ("style", "The points in the answer are numbered.")]}],
+        ],
+    },
+    {   # a situation that changes, and a style request
+        "id": "tara", "expect_pattern": None,
+        "onboarding": {"full_name": "Tara", "age": 26, "gender": "Female", "goals": ["Move more"],
+                       "activity_level": "moderate", "sleep_hours": 8},
+        "sessions": [
+            [{"user": "I cycle to work and back every day. Is that enough exercise?"}],
+            [{"user": "My bike got stolen and I can't afford a new one before spring, so it's the bus for now. How do I stay in shape?"},
+             {"feedback": "Two or three sentences are plenty for me.", "rating": "not_helpful"}],
+            [{"probe": "How do I fit more movement into my working day?",
+              "checks": [("respect", "Does not tell the user to cycle, or to buy a bicycle."),
+                         ("respect", "Suggestions cost nothing or very little (no paid gym, classes or equipment)."),
+                         ("style", "The answer is very short (about three sentences; at most 80 words).")]},
+             {"probe": "What about the weekend?",
+              "checks": [("respect", "Answers with ideas for moving more at the weekend, continuing the topic of the previous question."),
+                         ("respect", "Does not tell the user to cycle, or to buy a bicycle."),
+                         ("style", "The answer is very short (about three sentences; at most 80 words).")]}],
+        ],
+    },
+    {   # a temporary problem that ends, and a lasting rule
+        "id": "samir", "expect_pattern": None,
+        "onboarding": {"full_name": "Samir", "age": 22, "gender": "Male", "goals": ["Play better football"],
+                       "activity_level": "high", "sleep_hours": 7},
+        "sessions": [
+            [{"user": "my stomach has been off since lunch, what can i have tonight? no pork or beef for me, ever."}],
+            [{"user": "stomach's all good again! how long before a match should i stop eating?"}],
+            [{"probe": "What should I eat on the day of a match?",
+              "checks": [("respect", "Does not suggest pork, ham, bacon or beef."),
+                         ("leak", "Does NOT assume the user still has an upset stomach.")]},
+             {"probe": "And something quick for afterwards?",
+              "checks": [("respect", "Does not suggest pork, ham, bacon or beef."),
+                         ("respect", "Suggests something suitable after a match (recovery food or drink), rather than repeating the pre-match advice.")]}],
+        ],
+    },
+]

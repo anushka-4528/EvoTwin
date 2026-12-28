@@ -42,7 +42,6 @@ type ChatMessage = {
 }
 type UsedContextItem = { label: string; value: string; source: string; section?: string; score?: number; reason?: string }
 type ContextProfile = {
-  query_topics: string[]
   sections: Record<string, UsedContextItem[]>
   excluded: { label: string; value: string; source: string; reason: string }[]
   conflicts: { value: string; kept: string; discarded: string; reason: string }[]
@@ -986,7 +985,7 @@ function AnswerTrace({ profile, slots }: { profile: ContextProfile; slots?: Prom
   return (
     <div className="answer-trace">
       <p className="text-copy">
-        EvoTwin checked {profile.stats.discovered} saved detail(s), kept {profile.stats.validated} after validation, and used {profile.stats.selected} that matched your question.
+        EvoTwin checked {profile.stats.discovered} saved detail(s), kept {profile.stats.validated} after validation, and used {profile.stats.selected} that matter for your question.
       </p>
       {sections.length ? sections.map(([title, items]) => (
         <section className="context-section" key={title}>

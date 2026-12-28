@@ -12,7 +12,12 @@ logger = logging.getLogger(__name__)
 # text to embed it, so these categories are never indexed; the ACCM includes
 # them through its safety-topic rules instead.
 SENSITIVE_CATEGORIES = {"health_condition", "health_history", "allergy", "medication", "health_measurement", "women_health", "health_pattern",
-                        "health_fact", "private_fact"}
+                        "health_fact", "private_fact", "medical_report_excerpt", "symptom", "state", "mood"}
+
+
+def is_indexable(memory: dict[str, Any]) -> bool:
+    """Whether a memory may be written to ChromaDB. Notes for today often say how the user feels, so none are."""
+    return str(memory.get("category") or "") not in SENSITIVE_CATEGORIES and memory.get("memory_type") != "session"
 
 
 class VectorMemoryService:
@@ -100,7 +105,7 @@ class VectorMemoryService:
         content = str(memory.get("content") or "").strip()
         if collection is None or not memory_id or not user_id or not content:
             return False
-        if str(memory.get("category") or "") in SENSITIVE_CATEGORIES:
+        if not is_indexable(memory):
             # Nothing to index; remove any copy indexed before this rule existed.
             self.delete_memory(memory_id)
             return True

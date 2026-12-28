@@ -114,5 +114,5 @@ def concerns_prompt(concerns: list[dict[str, Any]]) -> str:
     due = due_concern(concerns)
     if due:
         text += (f"The user has not been asked about this since: {due['name']}. Unless their message already tells you, answer their question "
-                 "without assuming it continues, and make your one follow-up question a kind check on how it is now.\n")
+                 "without assuming it continues, and make your one follow-up question a kind check on whether it has cleared up, worded so that it does not assume the user still has it.\n")
     return text

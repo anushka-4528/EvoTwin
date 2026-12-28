@@ -188,7 +188,7 @@ async def update_me(payload: UserProfileUpdate, current_user: Dict[str, Any] = D
     purge_categories: set[str] = set()
     purge_report_data = False
     if update_data.get("health_consent") == "No":
-        purge_categories.update({"health_history", "health_condition", "allergy", "medical_report_excerpt", "health_pattern", "health_fact"})
+        purge_categories.update({"health_history", "health_condition", "allergy", "medical_report_excerpt", "health_pattern", "health_fact", "symptom", "state"})
         purge_report_data = True
     if update_data.get("health_measurements_consent") == "No":
         purge_categories.add("health_measurement")
@@ -254,7 +254,7 @@ async def complete_onboarding(payload: OnboardingComplete, current_user: Dict[st
     revoked_categories: set[str] = set()
     purge_report_data = False
     if payload.health_consent != "Yes":
-        revoked_categories.update({"health_history", "health_condition", "allergy", "medical_report_excerpt", "health_pattern", "health_fact"})
+        revoked_categories.update({"health_history", "health_condition", "allergy", "medical_report_excerpt", "health_pattern", "health_fact", "symptom", "state"})
         purge_report_data = True
     if payload.health_measurements_consent != "Yes":
         revoked_categories.add("health_measurement")
@@ -474,6 +474,6 @@ async def delete_me(current_user: Dict[str, Any] = Depends(get_current_user)):
     await db.medical_reports.delete_many({"user_id": current_user["user_id"]})
     await db.recommendations.delete_many({"user_id": current_user["user_id"]})
     await db.twin_history.delete_many({"user_id": current_user["user_id"]})
-    for collection in ("state_observations", "memory_updates", "context_profiles"):
+    for collection in ("state_observations", "concerns", "memory_updates", "context_profiles"):
         await db[collection].delete_many({"user_id": current_user["user_id"]})
     return {"status": "deleted"}

@@ -16,6 +16,14 @@ from app.schemas.report import ReportCandidateConfirmation
 from app.services.memory_service import create_memory
 
 router = APIRouter(prefix="/reports", tags=["reports"])
+
+
+async def _require_health_consent(user_id: str) -> None:
+    user = await get_db().users.find_one({"_id": ObjectId(user_id)})
+    if str((user or {}).get("health_consent") or "").strip().casefold() == "no":
+        raise HTTPException(status_code=403, detail="Turn on sharing of health details in Settings to add a health report.")
+
+
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_PDF_PAGES = 30
 MAX_CANDIDATES = 50
@@ -77,6 +85,7 @@ async def upload_report(
     file: UploadFile = File(...),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
+    await _require_health_consent(current_user["user_id"])
     try:
         filename = (file.filename or "").replace("\\", "/").split("/")[-1]
         if not filename.lower().endswith(".pdf") or file.content_type != "application/pdf":
@@ -161,6 +170,7 @@ async def confirm_report_candidate(
         }
     if candidate.get("rejected"):
         raise HTTPException(status_code=409, detail="This extracted item was already rejected.")
+    await _require_health_consent(current_user["user_id"])
 
     record = await create_memory(current_user["user_id"], {
         "category": "medical_report_excerpt",

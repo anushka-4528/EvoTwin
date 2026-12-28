@@ -7,7 +7,7 @@ from bson import ObjectId
 from bson.errors import InvalidId
 
 from app.database.connection import get_db
-from app.services.vector_service import vector_memory_service
+from app.services.vector_service import is_indexable, vector_memory_service
 
 logger = logging.getLogger(__name__)
 
@@ -163,7 +163,7 @@ async def sync_vector_index_entry(db: Any, memory: Dict[str, Any]) -> bool:
     except InvalidId:
         logger.error("Cannot persist vector sync state for memory with invalid id.")
         return synced
-    state = "synced" if synced else "pending_upsert" if active else "pending_delete"
+    state = ("synced" if not active or is_indexable(memory) else "not_indexed") if synced else "pending_upsert" if active else "pending_delete"
     await db.memories.update_one({"_id": object_id}, {"$set": {"vector_sync_status": state}})
     if not synced:
         logger.warning("Vector synchronization remains pending for memory %s", memory_id)
@@ -184,6 +184,8 @@ async def reconcile_vector_index(db: Any, user_id: str) -> None:
         if state is None:
             state = "pending_upsert" if memory.get("active", True) else "pending_delete"
             memory["vector_sync_status"] = state
+        if state == "synced" and memory.get("active", True) and not is_indexable(memory):
+            state = "pending_upsert"  # indexed before private details were kept out: this removes the copy
         if state not in {"pending_upsert", "pending_delete"}:
             continue
         await sync_vector_index_entry(db, memory)
@@ -201,6 +203,9 @@ async def delete_memory_categories(db: Any, user_id: str, categories: set[str]) 
             raise RuntimeError("Unable to remove a sensitive memory from the semantic index.")
         await db.memories.delete_one({"_id": memory["_id"], "user_id": user_id})
 
+    async for update in db.memory_updates.find({"user_id": user_id}):
+        if update.get("memory_key") in categories:
+            await db.memory_updates.delete_one({"_id": update["_id"], "user_id": user_id})
     async for event in db.twin_history.find({"user_id": user_id}):
         source = event.get("source")
         if event.get("category") in categories or source == "confirmed_medical_report":

@@ -18,17 +18,16 @@ remain as a fallback for the offline demo mode or when the model is unavailable.
 from __future__ import annotations
 
 import re
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from app.services.atee import KINDS, FeedbackSignal, analyse_feedback
 from app.services.concern_service import STATUSES
-from app.services.semantic import TOPIC_TERMS, detect_topics
+from app.services.semantic import detect_topics
 
 MAX_UPDATES = 6
 MAX_TEMPORARY_DAYS = 365
 DEFAULT_TEMPORARY_DAYS = 30
 FOR_NOW = re.compile(r"\b(?:these days|for now|at the moment|currently|temporarily|this month|for the time being)\b", re.I)
-TOPICS = set(TOPIC_TERMS)
 
 # What the model calls a type -> ATEE signal kind. Anything else is a free-text fact.
 TYPE_TO_KIND = {
@@ -70,8 +69,12 @@ def _duration(value: Any) -> tuple[str, Optional[int]]:
     return "long_term", None
 
 
-def parse_updates(raw: Any, message: str) -> Optional[list[FeedbackSignal]]:
-    """Validated twin updates, or None when the model gave no usable list (use the fallback rules)."""
+def parse_updates(raw: Any, message: str, following: Iterable[str] = ()) -> Optional[list[FeedbackSignal]]:
+    """Validated twin updates, or None when the model gave no usable list (use the fallback rules).
+
+    ``following`` names the problems already followed from day to day.
+    """
+    following = {name.casefold() for name in following}
     if not isinstance(raw, list):
         return None
     signals: list[FeedbackSignal] = []
@@ -96,6 +99,8 @@ def parse_updates(raw: Any, message: str) -> Optional[list[FeedbackSignal]]:
         concern = _text(item.get("concern"), 80).lower() or None if str(item.get("type")).casefold() == "state" else None
         status = str(item.get("status") or "new").casefold()
         status = status if status in STATUSES else "new"
+        if concern and status in {"new", "still"} and concern.casefold() not in following and str(item.get("lasts")).strip().casefold() == "lasting":
+            concern = None  # permanent, so it is a lasting fact and not a problem to follow until it is gone
         if concern:
             kind, memory_type, days, negate = "state", "session", None, False  # followed day by day by concern_service
         if kind == "state" and memory_type == "long_term":
@@ -111,13 +116,12 @@ def parse_updates(raw: Any, message: str) -> Optional[list[FeedbackSignal]]:
         limits = item.get("limits") is True or explained or kind in {"allergy", "food_aversion", "activity_aversion"}
         if memory_type == "session" or days:
             profile_field = None  # the profile holds lasting facts only
-        topics = {str(topic).casefold() for topic in item["topics"]} & TOPICS if isinstance(item.get("topics"), list) else set()
         signals.append(FeedbackSignal(
             kind=kind, category=category, value=fact[:1].upper() + fact[1:], memory_type=memory_type,
             importance=max(importance, 0.9) if limits else importance, confidence=0.85, profile_field=profile_field,
-            clause=quote, negate=negate, topics=sorted(topics), relevant_when=_text(item.get("relevant_when"), 200),
+            clause=quote, negate=negate, relevant_when=_text(item.get("relevant_when"), 200),
             limits=limits, expires_days=days, replaces=_text(item.get("replaces"), 200) or None, understood=True,
-            concern=concern, status=status))
+            concern=concern, status=status, health=sensitive == "health" or bool(concern)))
     return _with_allergy_check(signals, message)
 
 

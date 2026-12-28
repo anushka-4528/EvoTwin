@@ -6,7 +6,10 @@ Configurations
                        message only; nothing persists between conversations.
 * ``full_profile``    Every stored twin item is placed in the prompt with no
                        selection (naive long-term memory).
-* ``evohealthtwin``   ACCM: discovery, validation, ranking and structuring.
+* ``evohealthtwin``   ACCM up to the shortlist: discovery, validation and structuring. The
+                       last step, where the language model selects by meaning, needs an API
+                       call and is measured by the multi-session benchmark instead, so low
+                       precision here is expected.
 
 Metrics (per scenario, then macro-averaged)
 -------------------------------------------

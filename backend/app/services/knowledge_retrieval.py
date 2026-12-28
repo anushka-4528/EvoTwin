@@ -7,7 +7,7 @@ Built with LlamaIndex over a ChromaDB collection:
   plus the curated entries in ``knowledge_base.GUIDELINES``.
 * Embeddings: sentence-transformers/all-MiniLM-L6-v2 (the same local model as
   the memory index; no API calls).
-* Query time: the user's question and detected domain retrieve the top
+* Query time: the user's question retrieves the top
   matching passages above a similarity threshold. These are the only facts
   the model may cite.
 
@@ -124,13 +124,13 @@ def knowledge_index_status() -> dict[str, Any]:
 
 
 def retrieve_guidelines(query: str, topics: set[str], urgent: bool = False, top_k: int = TOP_K) -> list[dict[str, str]]:
-    """Grounding passages for a question: retrieved by LlamaIndex, or curated as a fallback."""
+    """Grounding passages for a question: retrieved by LlamaIndex, or the curated topic lookup when the index is unavailable."""
     curated = grounding_for(topics | ({"symptom"} if urgent else set()))
     index = _get_index()
     if index is None:
         return curated
     try:
-        nodes = index.as_retriever(similarity_top_k=top_k * 2).retrieve(f"{query} ({', '.join(sorted(topics))})")
+        nodes = index.as_retriever(similarity_top_k=top_k * 2).retrieve(query)
     except Exception as exc:
         logger.warning("Guideline retrieval failed (%s); using curated grounding.", type(exc).__name__)
         return curated
@@ -144,8 +144,6 @@ def retrieve_guidelines(query: str, topics: set[str], urgent: bool = False, top_
         if score < MIN_SIMILARITY or any(p["fact"] == text for p in passages):
             continue
         meta = node.node.metadata
-        if meta.get("topic") and topics and meta["topic"] not in topics and score < 0.6:
-            continue  # off-topic curated passage
         passages.append({"fact": text, "title": str(meta.get("title", "Guideline")), "publisher": str(meta.get("publisher", "")),
                          "url": str(meta.get("url", "")), "score": round(score, 3), "retrieval": "llamaindex"})
         if len(passages) >= top_k:
@@ -155,7 +153,7 @@ def retrieve_guidelines(query: str, topics: set[str], urgent: bool = False, top_
         emergency = GUIDELINES["symptom"][0]
         if not any(p["title"] == emergency["title"] for p in passages):
             passages.insert(0, {**emergency, "retrieval": "curated"})
-    return passages[:top_k] or curated
+    return passages[:top_k]
 
 
 def warm_up() -> Optional[dict[str, Any]]:

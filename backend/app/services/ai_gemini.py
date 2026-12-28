@@ -6,7 +6,7 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from app.core.config import get_settings
-from app.services.rpe import TWIN_UPDATE_RULES, ResponsiblePrompt
+from app.services.rpe import DOMAINS, TWIN_UPDATE_RULES, ResponsiblePrompt
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +26,8 @@ class GeminiChatResult(BaseModel):
     rationale: str
     uncertainty: str
     follow_up_question: str | None = None
+    context_selection: Any = None  # checked by ContextProfile.apply_selection
+    domain: Any = None
     twin_updates: Any = None  # checked by app.services.understanding; a malformed list never fails the answer
 
 
@@ -82,6 +84,8 @@ def parse_gemini_payload(payload: dict[str, Any], prompt: ResponsiblePrompt) -> 
         "follow_up_question": follow_up_question,
         "model_version": payload.get("modelVersion"),
         "twin_updates": result.twin_updates,
+        "context_selection": result.context_selection,
+        "domain": result.domain if result.domain in DOMAINS else None,
     }
 
 

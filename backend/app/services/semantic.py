@@ -1,9 +1,8 @@
-"""Relevance scoring used by the Adaptive Context Construction Module (ACCM).
+"""Text helpers.
 
-The lexical/topic scorer here is always available and deterministic. When
-SEMANTIC_BACKEND=chroma, the ACCM also receives embedding similarities from the
-ChromaDB memory index (app.services.vector_service) and uses whichever signal
-is stronger for each item.
+``detect_topics`` recognises topics by word prefixes. It does not decide what the
+ACCM selects or how live prompts are written (both work by meaning); it serves the
+offline demo guide, the rule-based fallbacks and the health-detail safety net.
 """
 
 from __future__ import annotations
@@ -68,17 +67,6 @@ def detect_topics(text: str) -> set[str]:
         for topic, prefixes in TOPIC_TERMS.items()
         if any(token.startswith(prefix) for token in tokens for prefix in prefixes)
     }
-
-
-SMALL_TALK = {
-    "hi", "hello", "hey", "thanks", "thank", "ok", "okay", "bye", "goodbye", "good", "great", "nice", "cool", "yes", "yeah",
-    "yep", "no", "nope", "sure", "morning", "afternoon", "evening", "night", "there", "lot", "much", "evotwin",
-}
-
-
-def is_small_talk(text: str) -> bool:
-    """Greetings, thanks and bare yes/no replies, which need no personal context."""
-    return all(token in SMALL_TALK for token in tokenize(text))
 
 
 def lexical_similarity(query: str, text: str) -> float:

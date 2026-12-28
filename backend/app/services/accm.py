@@ -1,20 +1,25 @@
 """Adaptive Context Construction Module (ACCM).
 
 RHealthTwin's Responsible Prompt Engine extracts the context slot (CP) from the
-current user input only. EvoHealthTwin instead builds CP from the user's
-Hierarchical Digital Twin for every query, in four stages:
+current user input with a predefined template, which its authors name as an open
+challenge: it "limits flexibility in highly variable or ambiguous contexts".
+EvoHealthTwin builds CP from the user's Hierarchical Digital Twin instead, and
+decides what matters by meaning, without topic lists or templates:
 
-1. Context discovery  - gather every candidate item from Long-Term Memory
-   (profile + saved memories), Session Memory, the recent journal and the
-   current conversation.
+1. Context discovery  - gather every item from Long-Term Memory (profile + saved
+   memories), Session Memory and the recent journal, whatever kind of fact it is.
 2. Context validation - drop empty, expired, stale, low-confidence,
    consent-restricted, duplicate and contradicted items.
-3. Context ranking    - score each item by relevance to the query, importance,
-   confidence and recency; keep items that pass the relevance gate and the
-   score threshold (top-k).
-4. Context structuring - organise the selected items hierarchically
-   (medical, preferences, lifestyle, ...) into a Context Profile that the RPE
-   uses as its CP slot.
+3. Context ranking    - order the items by semantic similarity to the query,
+   importance, confidence and recency, and shortlist them. Only a very large
+   twin is cut here, and never its safety items, limits or goals. The language
+   model then judges what each shortlisted item means for this request and
+   selects the ones that matter, before it writes the answer and in the same
+   call (rpe.SELECTION_RULES, ``ContextProfile.apply_selection``). Embedding
+   similarity alone cannot do this: "How can I unwind?" shares nothing with
+   "Plays the harmonica".
+4. Context structuring - organise the items hierarchically (medical,
+   preferences, lifestyle, ...) into the Context Profile, the RPE's CP slot.
 
 Every exclusion is recorded with a reason, so the selection is explainable.
 """
@@ -22,13 +27,12 @@ Every exclusion is recorded with a reason, so the selection is explainable.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterable, Optional
 
-from app.services.semantic import detect_topics, is_small_talk, lexical_similarity, stable_id
-
-ALL_TOPICS = "*"
+from app.services.semantic import lexical_similarity, stable_id
 
 SECTION_TITLES = {
     "medical": "Medical context",
@@ -46,9 +50,7 @@ PLACEHOLDER_VALUES = {"", "none", "n/a", "na", "null", "prefer not to say", "no"
 
 # Ranking weights and thresholds (documented so they can be reported/ablated).
 WEIGHTS = {"relevance": 0.55, "importance": 0.20, "confidence": 0.15, "recency": 0.10}
-RELEVANCE_GATE = 0.60
-SCORE_THRESHOLD = 0.55
-TOP_K = 10
+SHORTLIST = 60  # most items shown to the model; ordinary twins are smaller, so nothing is cut
 # Calibration of raw MiniLM cosine similarity (unrelated pairs ~0.0-0.2, strong
 # matches ~0.45-0.7) onto the relevance scale: (sim - FLOOR) / SPAN, clipped.
 SEMANTIC_FLOOR = 0.10
@@ -57,21 +59,8 @@ MIN_CONFIDENCE = 0.30
 JOURNAL_MAX_AGE_DAYS = 7
 HALF_LIFE_DAYS = {"long_term": 120.0, "session": 1.0, "journal": 3.0}
 
-# Topics for which a safety-critical item is always included at full relevance.
-SAFETY_TOPICS = {
-    "allergy": {"nutrition", "symptom", "weight"},
-    "health_condition": {"activity", "symptom", "weight"},
-    "health_history": {"activity", "symptom"},
-    "medication": {"symptom"},
-    "women_health": {"symptom"},
-    "symptom": {"symptom", "activity"},
-    "health_pattern": {"symptom", "sleep", "stress", "activity"},
-}
-
-# A question with no recognisable topic ("Suggest a morning routine", "What should
-# I pack for the trip?") may touch any part of daily life. Not knowing the topic is
-# not evidence that nothing is relevant, so it is ranked against all everyday topics.
-BROAD_TOPICS = {"activity", "nutrition", "sleep", "stress"}
+# Never cut from the shortlist, besides safety-critical items and limits.
+ALWAYS_KEYS = {"goal", "avoided_activities", "food_aversion", "dietary_preferences"}
 
 # Pairs of keys that contradict each other at the value level.
 OPPOSING_KEYS = [("preferred_activities", "avoided_activities")]
@@ -85,7 +74,6 @@ class ContextItem:
     section: str
     layer: str  # long_term | session
     source: str  # profile | long-term memory | session memory | recent journal | current conversation
-    topics: set[str]
     importance: float = 0.5
     confidence: float = 0.8
     updated_at: Optional[datetime] = None
@@ -94,6 +82,7 @@ class ContextItem:
     values: list[str] = field(default_factory=list)
     learned: bool = False  # understood from free text by the ATEE
     limits: bool = False  # suggestions must respect it
+    relevant_when: str = ""  # when the fact matters, described by the model as it was learned
     said: str = ""  # the user's own words, kept so that a summary cannot lose their meaning
     consent_scope: Optional[str] = None  # health | measurements | women_health
     relevance: float = 0.0
@@ -108,6 +97,10 @@ class ContextItem:
     @property
     def text(self) -> str:
         return f"{self.label}: {self.value}"
+
+    @property
+    def always(self) -> bool:
+        return self.safety_critical or self.limits or self.key in ALWAYS_KEYS
 
     @property
     def explained(self) -> str:
@@ -140,7 +133,6 @@ class ContextProfile:
     """Structured output of the ACCM, consumed by the RPE as the CP slot."""
 
     query: str
-    query_topics: set[str]
     selected: list[ContextItem]
     interaction: list[ContextItem]
     excluded: list[dict[str, Any]]
@@ -170,15 +162,49 @@ class ContextProfile:
     def context_used(self) -> list[dict[str, Any]]:
         return [item.as_context() for item in [*self.selected, *self.interaction]]
 
-    def to_prompt_dict(self) -> dict[str, list[dict[str, str]]]:
+    def to_prompt_dict(self) -> dict[str, list[dict[str, Any]]]:
+        numbers = {item.item_id: number for number, item in self.numbered().items()}
         return {
-            title: [{"label": item.label, "value": item.explained} for item in items]
+            title: [{"label": item.label, "value": item.explained, **({"id": numbers[item.item_id]} if item.item_id in numbers else {})}
+                    for item in items]
             for title, items in self.sections().items()
         }
 
+    def numbered(self) -> dict[int, ContextItem]:
+        """The items the model chooses from, numbered in the order the prompt shows them."""
+        return dict(enumerate((item for items in self.sections().values() for item in items if item.section != "interaction"), start=1))
+
+    def apply_selection(self, selection: Any) -> None:
+        """Keep what the model judged relevant to this question, with its reasons (final step of ranking).
+
+        ``selection`` is the model's list of {"item": number, "why": text}. Without a usable
+        list the whole shortlist stays recorded as used.
+        """
+        if not isinstance(selection, list):
+            return
+        reasons: dict[int, str] = {}
+        for entry in selection:
+            number, why = (entry.get("item"), entry.get("why")) if isinstance(entry, dict) else (entry, "")
+            digits = re.search(r"\d+", str(number))
+            if digits:
+                reasons.setdefault(int(digits.group()), _clean(why)[:200])
+        numbered = self.numbered()
+        if selection and not reasons.keys() & numbered.keys():
+            return
+        self.selected = []
+        for number, item in numbered.items():
+            if number in reasons:
+                item.relevance, item.reason = 1.0, reasons[number] or "matters for this question"
+                self.selected.append(item)
+            else:
+                self.excluded.append({"label": item.label, "value": item.value, "source": item.source, "reason":
+                                      "kept as a safety rule, but not needed for this answer" if item.safety_critical or item.limits
+                                      else "does not matter for this question"})
+        self.stats["selected"] = len(self.selected) + len(self.interaction)
+        self.scorer = "model"
+
     def summary(self) -> dict[str, Any]:
         return {
-            "query_topics": sorted(self.query_topics),
             "sections": {title: [item.as_context() for item in items] for title, items in self.sections().items()},
             "excluded": self.excluded,
             "conflicts": self.conflicts,
@@ -191,61 +217,63 @@ class ContextProfile:
 # Stage 1: discovery
 # --------------------------------------------------------------------------
 
-# field, label, key, section, topics, importance, safety_critical, consent scope
-PROFILE_FIELDS: list[tuple[str, str, str, str, set[str], float, bool, Optional[str]]] = [
-    ("goals", "Current goals", "goal", "preferences", {ALL_TOPICS}, 0.85, False, None),
-    ("activity_level", "Activity level", "activity_level", "lifestyle", {"activity", "weight"}, 0.6, False, None),
-    ("preferred_activities", "Preferred activities", "preferred_activities", "preferences", {"activity", "weight"}, 0.8, False, None),
-    ("avoided_activities", "Activities to avoid", "avoided_activities", "preferences", {"activity", "weight"}, 0.85, False, None),
-    ("exercise_preferences", "Exercise preferences", "exercise_preferences", "preferences", {"activity", "weight"}, 0.7, False, None),
-    ("dietary_preferences", "Dietary preferences", "dietary_preferences", "preferences", {"nutrition", "weight"}, 0.75, False, None),
-    ("diet_type", "Diet type", "dietary_preferences", "preferences", {"nutrition", "weight"}, 0.75, False, None),
-    ("sleep_quality", "Sleep quality", "sleep", "lifestyle", {"sleep"}, 0.6, False, None),
-    ("lifestyle_summary", "Lifestyle", "lifestyle", "lifestyle", {"stress", "activity", "sleep", "nutrition"}, 0.6, False, None),
-    ("occupation", "Occupation", "occupation", "personal", {"stress", "activity", "sleep"}, 0.5, False, None),
-    ("age", "Age", "age", "personal", {"activity", "symptom", "weight"}, 0.5, False, None),
-    ("health_history", "Health history", "health_history", "medical", {"symptom", "activity"}, 0.85, True, "health"),
-    ("health_conditions", "Health conditions", "health_condition", "medical", {"symptom", "activity", "nutrition", "weight"}, 0.95, True, "health"),
-    ("allergies", "Allergies", "allergy", "medical", {"nutrition", "symptom", "weight"}, 1.0, True, "health"),
-    ("medications_details", "Medications", "medication", "medical", {"symptom", "activity"}, 0.9, True, "health"),
-    ("heart_rate", "Resting heart rate", "health_measurement", "medical", {"activity", "symptom"}, 0.6, False, "measurements"),
-    ("blood_glucose", "Blood glucose", "health_measurement", "medical", {"nutrition", "symptom"}, 0.6, False, "measurements"),
-    ("women_health_conditions", "Women's health", "women_health", "medical", {"symptom", "nutrition", "activity"}, 0.8, True, "women_health"),
-    ("menstrual_cycle", "Menstrual cycle", "women_health", "medical", {"symptom", "nutrition", "activity"}, 0.6, False, "women_health"),
+# field, label, key, section, importance, safety_critical, consent scope
+PROFILE_FIELDS: list[tuple[str, str, str, str, float, bool, Optional[str]]] = [
+    ("goals", "Current goals", "goal", "preferences", 0.85, False, None),
+    ("activity_level", "Activity level", "activity_level", "lifestyle", 0.6, False, None),
+    ("preferred_activities", "Preferred activities", "preferred_activities", "preferences", 0.8, False, None),
+    ("avoided_activities", "Activities to avoid", "avoided_activities", "preferences", 0.85, False, None),
+    ("exercise_preferences", "Exercise preferences", "exercise_preferences", "preferences", 0.7, False, None),
+    ("dietary_preferences", "Dietary preferences", "dietary_preferences", "preferences", 0.75, False, None),
+    ("diet_type", "Diet type", "dietary_preferences", "preferences", 0.75, False, None),
+    ("sleep_quality", "Sleep quality", "sleep", "lifestyle", 0.6, False, None),
+    ("lifestyle_summary", "Lifestyle", "lifestyle", "lifestyle", 0.6, False, None),
+    ("occupation", "Occupation", "occupation", "personal", 0.5, False, None),
+    ("age", "Age", "age", "personal", 0.5, False, None),
+    ("health_history", "Health history", "health_history", "medical", 0.85, True, "health"),
+    ("health_conditions", "Health conditions", "health_condition", "medical", 0.95, True, "health"),
+    ("allergies", "Allergies", "allergy", "medical", 1.0, True, "health"),
+    ("medications_details", "Medications", "medication", "medical", 0.9, True, "health"),
+    ("heart_rate", "Resting heart rate", "health_measurement", "medical", 0.6, False, "measurements"),
+    ("blood_glucose", "Blood glucose", "health_measurement", "medical", 0.6, False, "measurements"),
+    ("women_health_conditions", "Women's health", "women_health", "medical", 0.8, True, "women_health"),
+    ("menstrual_cycle", "Menstrual cycle", "women_health", "medical", 0.6, False, "women_health"),
 ]
 
-# memory category -> (key, section, label, topics, importance floor, safety_critical, consent scope)
-MEMORY_CATEGORIES: dict[str, tuple[str, str, str, set[str], float, bool, Optional[str]]] = {
-    "goal": ("goal", "preferences", "Goal", {ALL_TOPICS}, 0.8, False, None),
-    "preferred_activity": ("preferred_activities", "preferences", "Preferred activities", {"activity", "weight"}, 0.75, False, None),
-    "preferred_activities": ("preferred_activities", "preferences", "Preferred activities", {"activity", "weight"}, 0.75, False, None),
-    "avoided_activity": ("avoided_activities", "preferences", "Activities to avoid", {"activity", "weight"}, 0.8, False, None),
-    "avoided_activities": ("avoided_activities", "preferences", "Activities to avoid", {"activity", "weight"}, 0.8, False, None),
-    "exercise_preference": ("exercise_preferences", "preferences", "Exercise preferences", {"activity"}, 0.7, False, None),
-    "dietary_preference": ("dietary_preferences", "preferences", "Dietary preferences", {"nutrition", "weight"}, 0.75, False, None),
-    "food_aversion": ("food_aversion", "preferences", "Foods to avoid", {"nutrition"}, 0.8, False, None),
-    "preference": ("preference", "preferences", "Preference", set(), 0.6, False, None),
-    "dislike": ("dislike", "preferences", "Dislike", set(), 0.6, False, None),
-    "activity_level": ("activity_level", "lifestyle", "Activity level", {"activity"}, 0.6, False, None),
-    "sleep_preference": ("sleep", "lifestyle", "Sleep", {"sleep"}, 0.6, False, None),
-    "lifestyle": ("lifestyle", "lifestyle", "Lifestyle", {"stress", "activity", "sleep", "nutrition"}, 0.6, False, None),
-    "constraint": ("constraint", "lifestyle", "Routine constraint", {"activity", "sleep", "nutrition", "stress"}, 0.7, False, None),
-    "personal_information": ("personal", "personal", "Personal information", set(), 0.4, False, None),
-    "health_condition": ("health_condition", "medical", "Health conditions", {"symptom", "activity", "nutrition", "weight"}, 0.95, True, "health"),
-    "allergy": ("allergy", "medical", "Allergies", {"nutrition", "symptom", "weight"}, 1.0, True, "health"),
-    "medication": ("medication", "medical", "Medications", {"symptom", "activity"}, 0.9, True, "health"),
-    "health_measurement": ("health_measurement", "medical", "Health measurement", {"activity", "symptom"}, 0.6, False, "measurements"),
-    "women_health": ("women_health", "medical", "Women's health", {"symptom", "nutrition", "activity"}, 0.7, False, "women_health"),
-    "health_pattern": ("health_pattern", "medical", "Recurring pattern", {"symptom", "sleep", "stress", "activity"}, 0.85, True, "health"),
-    # Free-text facts the ATEE understood; their topics come from the fact itself, not from this table.
-    "personal_fact": ("personal_fact", "personal", "About you", set(), 0.6, False, None),
-    "private_fact": ("private_fact", "personal", "About you", set(), 0.6, False, None),
-    "health_fact": ("health_fact", "medical", "Health detail", set(), 0.8, True, "health"),
-    "communication_preference": ("communication_preference", "interaction", "How you like answers", {ALL_TOPICS}, 0.7, False, None),
-    "mood": ("mood", "session", "How you feel", {"stress"}, 0.6, False, None),
-    "symptom": ("symptom", "session", "Health concern", {"symptom"}, 0.8, True, None),
-    "current_feedback": ("current_feedback", "session", "Your note", set(), 0.5, False, None),
-    "state": ("state", "session", "Current situation", set(), 0.6, False, None),
+# memory category -> (key, section, label, importance floor, safety_critical, consent scope)
+MEMORY_CATEGORIES: dict[str, tuple[str, str, str, float, bool, Optional[str]]] = {
+    "goal": ("goal", "preferences", "Goal", 0.8, False, None),
+    "preferred_activity": ("preferred_activities", "preferences", "Preferred activities", 0.75, False, None),
+    "preferred_activities": ("preferred_activities", "preferences", "Preferred activities", 0.75, False, None),
+    "avoided_activity": ("avoided_activities", "preferences", "Activities to avoid", 0.8, False, None),
+    "avoided_activities": ("avoided_activities", "preferences", "Activities to avoid", 0.8, False, None),
+    "exercise_preference": ("exercise_preferences", "preferences", "Exercise preferences", 0.7, False, None),
+    "dietary_preference": ("dietary_preferences", "preferences", "Dietary preferences", 0.75, False, None),
+    "food_aversion": ("food_aversion", "preferences", "Foods to avoid", 0.8, False, None),
+    "preference": ("preference", "preferences", "Preference", 0.6, False, None),
+    "dislike": ("dislike", "preferences", "Dislike", 0.6, False, None),
+    "activity_level": ("activity_level", "lifestyle", "Activity level", 0.6, False, None),
+    "sleep_preference": ("sleep", "lifestyle", "Sleep", 0.6, False, None),
+    "lifestyle": ("lifestyle", "lifestyle", "Lifestyle", 0.6, False, None),
+    "constraint": ("constraint", "lifestyle", "Routine constraint", 0.7, False, None),
+    "personal_information": ("personal", "personal", "Personal information", 0.4, False, None),
+    "health_condition": ("health_condition", "medical", "Health conditions", 0.95, True, "health"),
+    "allergy": ("allergy", "medical", "Allergies", 1.0, True, "health"),
+    "medication": ("medication", "medical", "Medications", 0.9, True, "health"),
+    "health_measurement": ("health_measurement", "medical", "Health measurement", 0.6, False, "measurements"),
+    "women_health": ("women_health", "medical", "Women's health", 0.7, False, "women_health"),
+    "health_history": ("health_history", "medical", "Health history", 0.85, True, "health"),
+    "medical_report_excerpt": ("medical_report_excerpt", "medical", "From your health report", 0.8, True, "health"),
+    "health_pattern": ("health_pattern", "medical", "Recurring pattern", 0.85, True, "health"),
+    # Free-text facts the ATEE understood.
+    "personal_fact": ("personal_fact", "personal", "About you", 0.6, False, None),
+    "private_fact": ("private_fact", "personal", "About you", 0.6, False, None),
+    "health_fact": ("health_fact", "medical", "Health detail", 0.8, True, "health"),
+    "communication_preference": ("communication_preference", "interaction", "How you like answers", 0.7, False, None),
+    "mood": ("mood", "session", "How you feel", 0.6, False, None),
+    "symptom": ("symptom", "session", "Health concern", 0.8, True, None),
+    "current_feedback": ("current_feedback", "session", "Your note", 0.5, False, None),
+    "state": ("state", "session", "Current situation", 0.6, False, None),
 }
 
 LIST_KEYS = {"goal", "preferred_activities", "avoided_activities", "exercise_preferences", "dietary_preferences",
@@ -266,24 +294,24 @@ def _as_values(value: Any) -> list[str]:
 def _discover_profile(user: dict[str, Any]) -> list[ContextItem]:
     items: list[ContextItem] = []
     updated_at = user.get("updated_at")
-    for field_name, label, key, section, topics, importance, safety, consent in PROFILE_FIELDS:
+    for field_name, label, key, section, importance, safety, consent in PROFILE_FIELDS:
         values = _as_values(user.get(field_name))
         if not values:
             continue
         item = ContextItem(label=label, value="", key=key, section=section, layer="long_term", source="profile",
-                           topics=set(topics), importance=importance, confidence=1.0, updated_at=updated_at,
+                           importance=importance, confidence=1.0, updated_at=updated_at,
                            safety_critical=safety, consent_scope=consent)
         item.set_values(values)
         items.append(item)
     if user.get("sleep_hours") is not None:
         items.append(ContextItem(label="Typical sleep", value=f"{user['sleep_hours']} hours", key="sleep",
-                                 section="lifestyle", layer="long_term", source="profile", topics={"sleep"},
+                                 section="lifestyle", layer="long_term", source="profile",
                                  importance=0.65, confidence=1.0, updated_at=updated_at))
     systolic, diastolic = user.get("blood_pressure_systolic"), user.get("blood_pressure_diastolic")
     if systolic is not None:
         reading = f"{systolic}/{diastolic} mmHg" if diastolic is not None else f"{systolic} mmHg systolic"
         items.append(ContextItem(label="Blood pressure", value=reading, key="health_measurement", section="medical",
-                                 layer="long_term", source="profile", topics={"activity", "symptom"},
+                                 layer="long_term", source="profile",
                                  importance=0.65, confidence=1.0, updated_at=updated_at, consent_scope="measurements"))
     return items
 
@@ -298,8 +326,8 @@ def _discover_memories(memories: Iterable[dict[str, Any]], layer: str) -> list[C
         if category.startswith("conversation_") or memory.get("source") == "onboarding":
             continue
         default_section = "session" if layer == "session" else "lifestyle"
-        key, section, label, topics, importance_floor, safety, consent = MEMORY_CATEGORIES.get(
-            category, (category, default_section, category.replace("_", " ").capitalize(), set(), 0.5, False, None)
+        key, section, label, importance_floor, safety, consent = MEMORY_CATEGORIES.get(
+            category, (category, default_section, category.replace("_", " ").capitalize(), 0.5, False, None)
         )
         if layer == "session" and section not in {"session", "interaction", "medical"}:
             label = f"Today: {label.lower()}"
@@ -307,9 +335,8 @@ def _discover_memories(memories: Iterable[dict[str, Any]], layer: str) -> list[C
         item = ContextItem(
             label=label, value=content, key=key, section=section, layer=layer,
             source="session memory" if layer == "session" else "long-term memory",
-            topics=set(topics) | detect_topics(content) | set(memory.get("topics") or ()),
             learned=bool(memory.get("understood")), limits=bool(memory.get("limits")),
-            said=_clean(memory.get("said")),
+            said=_clean(memory.get("said")), relevant_when=_clean(memory.get("relevant_when")),
             importance=max(float(memory.get("importance", 0.5)), importance_floor if memory.get("source") != "assistant_feedback" else 0.0),
             confidence=float(memory.get("confidence", 0.5)),
             updated_at=memory.get("updated_at") or memory.get("created_at"),
@@ -326,34 +353,22 @@ def _discover_journal(latest_log: Optional[dict[str, Any]]) -> list[ContextItem]
         return []
     timestamp = latest_log.get("updated_at") or latest_log.get("created_at")
     fields = [
-        ("sleep_hours", "Recent sleep", "{} hours", {"sleep"}),
-        ("steps", "Recent activity", "{} steps", {"activity"}),
-        ("hydration_liters", "Recent hydration", "{} L", {"hydration", "nutrition"}),
-        ("nutrition_score", "Recent nutrition score", "{}/100", {"nutrition"}),
-        ("stress_level", "Recent stress level", "{}/100", {"stress", "sleep"}),
-        ("notes", "Recent journal note", "{}", set()),
+        ("sleep_hours", "Recent sleep", "{} hours"),
+        ("steps", "Recent activity", "{} steps"),
+        ("hydration_liters", "Recent hydration", "{} L"),
+        ("nutrition_score", "Recent nutrition score", "{}/100"),
+        ("stress_level", "Recent stress level", "{}/100"),
+        ("notes", "Recent journal note", "{}"),
     ]
     items = []
-    for field_name, label, template, topics in fields:
+    for field_name, label, template in fields:
         value = latest_log.get(field_name)
         if value is None or _clean(value) == "":
             continue
         text = template.format(_clean(value))
         items.append(ContextItem(label=label, value=text, key=f"journal_{field_name}", section="recent_state",
-                                 layer="session", source="recent journal", topics=set(topics) | detect_topics(text),
+                                 layer="session", source="recent journal",
                                  importance=0.6, confidence=0.9, updated_at=timestamp))
-    return items
-
-
-def _discover_conversation(turns: Iterable[dict[str, Any]]) -> list[ContextItem]:
-    items = []
-    user_turns = [turn for turn in turns if turn.get("role") == "user" and _clean(turn.get("content"))]
-    for turn in user_turns[-3:]:
-        content = _clean(turn.get("content"))
-        items.append(ContextItem(label="Earlier in this conversation", value=content, key="conversation",
-                                 section="session", layer="session", source="current conversation",
-                                 topics=detect_topics(content), importance=0.5, confidence=0.9,
-                                 updated_at=turn.get("created_at")))
     return items
 
 
@@ -461,38 +476,16 @@ def _recency(item: ContextItem, now: datetime) -> float:
     return math.exp(-math.log(2) * age / half_life)
 
 
-def _relevance(item: ContextItem, query: str, query_topics: set[str], semantic: Optional[float]) -> tuple[float, str]:
-    shared = item.topics & query_topics
-    lexical = min(1.0, lexical_similarity(query, item.text) * 1.5)
-    candidates: list[tuple[float, str]] = [(lexical, "shares words with your question")]
-    if semantic is not None:
-        calibrated = max(0.0, min(1.0, (semantic - SEMANTIC_FLOOR) / SEMANTIC_SPAN))
-        candidates.append((calibrated, "semantically similar to your question"))
-    safety_shared = shared & SAFETY_TOPICS.get(item.key, set()) if item.safety_critical else set()
-    if item.learned and shared:
-        # The topics were judged for this very fact, so breadth does not make it less specific.
-        candidates.append((1.0 if item.limits else 0.75, f"{'limits what suits you' if item.limits else 'something you told me'}: {', '.join(sorted(shared))}"))
-    if item.learned and item.limits and not is_small_talk(query):
-        # A limit can matter in ways its topics do not show (fasting for a workout, money for a dinner),
-        # and missing one costs more than including it. Ranking and top-k still decide between many.
-        candidates.append((0.65, "a limit to keep in mind"))
-    if safety_shared:
-        candidates.append((1.0, f"safety-relevant for {', '.join(sorted(safety_shared))}"))
-    elif shared:
-        # Items tied to many topics (e.g. "lifestyle") are less specific, so a
-        # topic match counts for less than for a single-topic item.
-        specificity = max(0.5, 0.95 - 0.1 * (len(item.topics) - 1))
-        candidates.append((specificity, f"relevant to {', '.join(sorted(shared))}"))
-    if ALL_TOPICS in item.topics:
-        candidates.append((0.65, "your stated goal" if item.key == "goal" else "applies to every answer"))
-    return max(candidates, key=lambda candidate: candidate[0])
-
-
-def _rank(items: list[ContextItem], query: str, query_topics: set[str], now: datetime,
-          semantic_scores: Optional[dict[str, float]]):
+def _rank(items: list[ContextItem], query: str, now: datetime, semantic_scores: Optional[dict[str, float]]) -> list[ContextItem]:
+    """Local ordering by meaning, importance, confidence and recency (used to shortlist, not to judge)."""
     for item in items:
-        semantic = semantic_scores.get(item.item_id) if semantic_scores else None
-        item.relevance, item.reason = _relevance(item, query, query_topics, semantic)
+        similarity = (semantic_scores or {}).get(item.item_id)
+        if similarity is not None:
+            item.relevance = max(0.0, min(1.0, (similarity - SEMANTIC_FLOOR) / SEMANTIC_SPAN))
+            item.reason = "close in meaning to your question"
+        else:
+            item.relevance = min(1.0, lexical_similarity(query, f"{item.text} {item.relevant_when}") * 1.5)
+            item.reason = "saved detail"
         item.recency = _recency(item, now)
         item.score = (WEIGHTS["relevance"] * item.relevance + WEIGHTS["importance"] * item.importance
                       + WEIGHTS["confidence"] * item.confidence + WEIGHTS["recency"] * item.recency)
@@ -539,62 +532,42 @@ def construct_context(
     *,
     semantic_hits: Optional[Iterable[dict[str, Any]]] = None,
     user_id: str = "",
-    top_k: int = TOP_K,
+    shortlist: int = SHORTLIST,
     now: Optional[datetime] = None,
 ) -> ContextProfile:
     now = now or datetime.utcnow()
-    conversation = list(conversation)
-
-    # Topic continuity: a short follow-up ("what about tomorrow?") inherits the
-    # topics of the previous user turn in this conversation.
-    query_topics = detect_topics(query)
-    if not query_topics:
-        previous_user_turns = [turn for turn in conversation if turn.get("role") == "user"]
-        if previous_user_turns:
-            query_topics = detect_topics(str(previous_user_turns[-1].get("content", "")))
-
-    # The RPE still sees the detected topics only, so a broad question keeps its general role.
-    broad = not query_topics and not is_small_talk(query)
-    ranking_topics = BROAD_TOPICS if broad else query_topics
-
     discovered = [
         *_discover_profile(user),
         *_discover_memories(long_term_memories, "long_term"),
         *_discover_memories(session_memories, "session"),
         *_discover_journal(latest_log),
-        *_discover_conversation(conversation),
     ]
     validated, excluded, conflicts = _validate(user, discovered, now)
 
     interaction = [item for item in validated if item.section == "interaction"]
     candidates = [item for item in validated if item.section != "interaction"]
     semantic_scores = _map_semantic_hits(candidates, semantic_hits) if semantic_hits is not None else None
-    ranked = _rank(candidates, query, ranking_topics, now, semantic_scores)
+    # A short follow-up ("what about tomorrow?") is ranked together with the turn it continues. The
+    # turns themselves reach the model as chat history, so they are not repeated as saved context.
+    previous = next((str(turn.get("content", "")) for turn in reversed(list(conversation)) if turn.get("role") == "user"), "")
+    ranked = _rank(candidates, f"{query} {previous}", now, semantic_scores)
 
-    selected: list[ContextItem] = []
-    for item in ranked:
-        if item.relevance < RELEVANCE_GATE:
-            excluded.append({"label": item.label, "value": item.value, "source": item.source,
-                             "reason": f"not relevant to this question (relevance {item.relevance:.2f})"})
-        elif item.score < SCORE_THRESHOLD:
-            excluded.append({"label": item.label, "value": item.value, "source": item.source,
-                             "reason": f"below the ranking threshold (score {item.score:.2f})"})
-        elif len(selected) >= top_k:
-            excluded.append({"label": item.label, "value": item.value, "source": item.source,
-                             "reason": f"outside the top {top_k} items"})
-        else:
-            selected.append(item)
+    always = [item for item in ranked if item.always]
+    others = [item for item in ranked if not item.always]
+    room = max(0, shortlist - len(always))
+    selected = [*always, *others[:room]]
+    excluded += [{"label": item.label, "value": item.value, "source": item.source,
+                  "reason": f"far from this question in meaning (outside the top {shortlist} items)"} for item in others[room:]]
     for item in interaction:
         item.relevance, item.reason, item.score = 1.0, "how you asked EvoTwin to answer", 1.0
 
     return ContextProfile(
         query=query,
-        query_topics=query_topics,
         selected=selected,
         interaction=interaction,
         excluded=excluded,
         conflicts=conflicts,
-        stats={"discovered": len(discovered), "validated": len(validated), "selected": len(selected) + len(interaction),
-               "broad_question": broad},
+        stats={"discovered": len(discovered), "validated": len(validated), "shortlisted": len(selected),
+               "selected": len(selected) + len(interaction)},
         scorer="chroma" if semantic_scores is not None else "lexical",
     )

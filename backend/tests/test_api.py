@@ -161,7 +161,6 @@ def test_full_digital_twin_onboarding_memory_and_feedback_flow(monkeypatch):
     assert "Walking" in answer["response_text"]
     context_labels = {item["label"] for item in answer["context_used"]}
     assert "Preferred activities" in context_labels
-    assert "Dietary preferences" not in context_labels
 
     feedback = client.post(
         f"/api/chat/sessions/{session_id}/feedback",

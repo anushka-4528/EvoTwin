@@ -90,7 +90,7 @@ OPPOSITE = {"preferred_activities": "avoided_activities", "avoided_activities": 
             "preference": "dislike", "dislike": "preference"}
 PROFILE_OPPOSITE = {"preferred_activities": "avoided_activities", "avoided_activities": "preferred_activities"}
 SAFETY_CATEGORIES = {"allergy", "health_condition", "medication", "women_health", "health_measurement", "health_pattern",
-                     "health_fact"}
+                     "health_fact", "health_history", "medical_report_excerpt"}
 HEALTH_CATEGORIES = {"allergy", "health_fact"}
 # Free-text facts of these categories are saved only after the user confirms.
 CONFIRM_CATEGORIES = {"health_fact": "This is a health detail", "private_fact": "This is a private detail"}
@@ -109,7 +109,6 @@ class FeedbackSignal:
     clause: str
     negate: bool = False
     # Set for updates the model understood from free text (app.services.understanding).
-    topics: list[str] = field(default_factory=list)
     relevant_when: str = ""
     limits: bool = False
     expires_days: Optional[int] = None
@@ -117,6 +116,7 @@ class FeedbackSignal:
     concern: Optional[str] = None  # the problem this message is about, named by the model
     status: str = "new"
     understood: bool = False
+    health: bool = False  # about the user's health, also when it lasts only today
 
 
 def _tidy(value: str) -> str:
@@ -596,7 +596,7 @@ async def _apply_signal(db: Any, user: dict[str, Any], signal: FeedbackSignal, m
             "feedback_id": context["feedback_id"],
         }
         if signal.understood:
-            doc.update({"topics": signal.topics, "relevant_when": signal.relevant_when, "limits": signal.limits, "understood": True,
+            doc.update({"relevant_when": signal.relevant_when, "limits": signal.limits, "understood": True,
                         "said": signal.clause[:200], "concern": signal.concern})
         result = await db.memories.insert_one(doc)
         memories.append({**doc, "_id": result.inserted_id})
@@ -794,8 +794,8 @@ async def evolve_twin(db: Any, user_id: str, rating: str, correction: str, feedb
 
     skipped: list[str] = []
     if str(user.get("health_consent") or "").casefold() == "no":
-        skipped = [s.value for s in signals if s.category in HEALTH_CATEGORIES]
-        signals = [s for s in signals if s.category not in HEALTH_CATEGORIES]
+        skipped = [s.value for s in signals if s.category in HEALTH_CATEGORIES or s.health]
+        signals = [s for s in signals if s.category not in HEALTH_CATEGORIES and not s.health]
     if correction and not signals and not skipped and not noted:
         signals = [FeedbackSignal(kind="note", category="current_feedback", value=correction[:500], memory_type="session",
                                   importance=0.5, confidence=0.6, profile_field=None, clause=correction)]

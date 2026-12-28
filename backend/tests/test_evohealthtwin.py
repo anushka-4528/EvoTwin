@@ -33,23 +33,13 @@ def _labels(profile):
 
 # ------------------------------------------------------------------ ACCM ---
 
-def test_accm_selects_only_query_relevant_context():
-    activity = construct_context("What exercise should I do today?", USER, now=NOW)
-    assert {"Preferred activities", "Activities to avoid", "Health conditions"} <= _labels(activity)
-    assert "Dietary preferences" not in _labels(activity)
-    assert "Allergies" not in _labels(activity)
-
-    food = construct_context("What should I eat for dinner?", USER, now=NOW)
-    assert {"Allergies", "Dietary preferences"} <= _labels(food)
-    assert "Preferred activities" not in _labels(food)
-    assert any("not relevant" in item["reason"] for item in food.excluded)
-
-
-def test_accm_safety_critical_items_are_marked():
-    profile = construct_context("What should I eat?", USER, now=NOW)
-    allergy = next(item for item in profile.selected if item.label == "Allergies")
-    assert allergy.relevance == 1.0
-    assert "safety-relevant" in allergy.reason
+def test_accm_keeps_only_what_the_model_judged_relevant():
+    profile = construct_context("What should I eat for dinner?", USER, now=NOW)
+    assert {"Allergies", "Dietary preferences", "Preferred activities"} <= _labels(profile)
+    chosen = [n for n, item in profile.numbered().items() if item.label in {"Allergies", "Dietary preferences"}]
+    profile.apply_selection([{"item": n, "why": "food"} for n in chosen])
+    assert _labels(profile) == {"Allergies", "Dietary preferences"}
+    assert any("does not matter" in item["reason"] for item in profile.excluded)
 
 
 def test_accm_resolves_conflicts_in_favour_of_newer_feedback():
@@ -74,13 +64,6 @@ def test_accm_validation_drops_stale_consentless_and_duplicate_items():
     assert "Health conditions" not in _labels(profile)
 
 
-def test_accm_follow_up_inherits_topic_from_conversation():
-    conversation = [{"role": "user", "content": "Can you suggest an exercise routine?"}]
-    profile = construct_context("What about in the evening?", USER, conversation=conversation, now=NOW)
-    assert "activity" in profile.query_topics
-    assert "Preferred activities" in _labels(profile)
-
-
 def test_accm_structures_context_hierarchically():
     profile = construct_context("What exercise should I do?", USER, now=NOW)
     sections = profile.to_prompt_dict()
@@ -94,7 +77,7 @@ def test_rpe_builds_slots_from_twin_context():
     profile = construct_context("What exercise should I do?", USER, now=NOW)
     prompt = build_responsible_prompt("What exercise should I do?", profile)
     assert prompt.slots.domain == "activity"
-    assert "movement coach" in prompt.slots.ROLE
+    assert "judged by its meaning" in prompt.slots.ROLE
     assert any("Running" in rule for rule in prompt.slots.FILT)
     assert any("Asthma" in rule for rule in prompt.slots.FILT)
     assert "Preferred activities: Walking, Yoga" in prompt.user_prompt
@@ -201,7 +184,7 @@ def test_rpe_uses_retrieved_grounding_and_falls_back_to_curated():
 
     profile = construct_context("How much exercise per week?", USER, now=NOW)
     # Under tests the LlamaIndex index is not loaded, so retrieval falls back to the curated entries.
-    curated = retrieve_guidelines("How much exercise per week?", set(profile.query_topics))
+    curated = retrieve_guidelines("How much exercise per week?", {"activity"})
     assert curated and curated[0]["publisher"] == "World Health Organization"
     retrieved = [{"fact": "Retrieved passage.", "title": "Doc", "publisher": "WHO", "url": ""}]
     prompt = build_responsible_prompt("How much exercise per week?", profile, retrieved)
