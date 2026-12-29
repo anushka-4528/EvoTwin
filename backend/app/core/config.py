@@ -23,7 +23,7 @@ class Settings(BaseSettings):
         validation_alias="CHROMA_PERSIST_DIR",
     )
     gemini_api_key: str = Field(default_factory=lambda: os.getenv("GEMINI_API_KEY", ""))
-    gemini_model: str = Field(default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-2.5-flash"))
+    gemini_model: str = Field(default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"))
     gemini_timeout_seconds: float = Field(default_factory=lambda: float(os.getenv("GEMINI_TIMEOUT_SECONDS", "30")), gt=0)
     # "embedded" stores vectors on disk in CHROMA_PERSIST_DIR; any other value is a Chroma server host.
     chroma_host: str = Field(default_factory=lambda: os.getenv("CHROMA_HOST", "embedded"))
