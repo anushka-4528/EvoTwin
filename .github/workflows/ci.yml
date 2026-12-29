@@ -147,7 +147,7 @@ jobs:
       PYTHONPATH: .
       ENVIRONMENT: test
       DEMO_MODE: "false"
-      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || secrets.GEMINI }}
       GEMINI_MODEL: gemini-2.5-flash
     steps:
       - name: Check out repository
