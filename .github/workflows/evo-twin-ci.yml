@@ -23,7 +23,7 @@ jobs:
       run:
         working-directory: backend
     env:
-      PYTHONPATH: backend
+      PYTHONPATH: .
       ENVIRONMENT: test
       DEMO_MODE: "true"
       SEMANTIC_BACKEND: lexical
