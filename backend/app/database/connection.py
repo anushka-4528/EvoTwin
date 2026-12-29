@@ -145,7 +145,9 @@ def get_database_client() -> Any:
     global _default_client
     settings = get_settings()
 
-    if os.environ.get("PYTEST_CURRENT_TEST") or settings.environment.lower() in {"test", "testing"}:
+    use_real_mongo_tests = os.environ.get("EVOTWIN_USE_REAL_MONGO_TESTS") == "1"
+    in_test_mode = bool(os.environ.get("PYTEST_CURRENT_TEST")) or settings.environment.lower() in {"test", "testing"}
+    if in_test_mode and not use_real_mongo_tests:
         if _default_client is None or not hasattr(_default_client, "_store"):
             logger.info("Using in-memory fallback database for test environment.")
             _default_client = InMemoryAsyncDatabase()
