@@ -124,6 +124,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
       - name: Set up Python
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -148,7 +149,7 @@ jobs:
       ENVIRONMENT: test
       DEMO_MODE: "false"
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || secrets.GEMINI }}
-      GEMINI_MODEL: gemini-2.5-flash
+      GEMINI_MODEL: gemini-3.5-flash-lite
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
