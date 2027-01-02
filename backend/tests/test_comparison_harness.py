@@ -279,7 +279,10 @@ def test_refresh_cache_forces_api_call_and_replaces_cached_response(tmp_path, mo
 def test_generate_per_call_refresh_is_forwarded(tmp_path, monkeypatch):
     client = LLMClient(tmp_path / "cache.sqlite")
     client.api_key = "test-key"
-    body = {"contents": [{"role": "user", "parts": [{"text": "x"}]}]}
+    body = {
+        "contents": [{"role": "user", "parts": [{"text": "x"}]}],
+        "generationConfig": {"maxOutputTokens": 4096},
+    }
     key = client._key("m", body)
     client._db.execute(
         "INSERT INTO calls VALUES (?, ?, ?, ?, ?, ?)",
