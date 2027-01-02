@@ -345,8 +345,12 @@ async def main_async(args) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     from app.evaluation.llm import LLMClient  # noqa: PLC0415
 
-    llm = LLMClient(BENCH_DIR / "cache.sqlite", rpm={args.gen_model: args.gen_rpm, args.judge_model: args.judge_rpm},
-                    concurrency=args.concurrency)
+    llm = LLMClient(
+        BENCH_DIR / "cache.sqlite",
+        rpm={args.gen_model: args.gen_rpm, args.judge_model: args.judge_rpm},
+        concurrency=args.concurrency,
+        refresh_cache=args.refresh_cache,
+    )
     started = time.strftime("%Y-%m-%d %H:%M:%S")
     single_rows: list[dict[str, Any]] = []
     long_rows: list[dict[str, Any]] = []
@@ -396,6 +400,11 @@ def main() -> None:
     parser.add_argument("--no-bertscore", action="store_true")
     parser.add_argument("--run-name", default=time.strftime("run-%Y%m%d-%H%M%S"))
     parser.add_argument("--dry-run", action="store_true", help="print the planned number of API calls and exit")
+    parser.add_argument(
+        "--refresh-cache",
+        action="store_true",
+        help="force fresh Gemini API calls and replace matching cached responses",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     for noisy in ("httpx", "chromadb", "sentence_transformers", "llama_index"):
