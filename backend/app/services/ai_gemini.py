@@ -119,7 +119,11 @@ async def generate_gemini_response(
     conversation_history: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Send the RPE's system instruction and user prompt to Gemini."""
-    body = build_request_body(prompt, conversation_history)
+    valid_history = [
+        turn for turn in (conversation_history or [])
+        if turn.get("role") in {"user", "assistant"} and turn.get("content")
+    ]
+    body = build_request_body(prompt, valid_history[-4:])
     try:
         return parse_gemini_payload(await _post(body), prompt)
     except MalformedReply:

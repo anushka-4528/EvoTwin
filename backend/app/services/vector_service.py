@@ -90,6 +90,7 @@ class VectorMemoryService:
 
                 self._embedding_function = SentenceTransformerEmbeddingFunction(
                     model_name="all-MiniLM-L6-v2",
+                    device="cpu",
                 )
                 return self._embedding_function
             except Exception as exc:

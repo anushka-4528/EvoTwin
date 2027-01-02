@@ -115,8 +115,14 @@ SELECTION_FIELD = ("Its first field is context_selection, a list of objects with
                    "words on what it means for this request); use [] if none matter. Then ")
 
 OUTPUT_CONTRACT = (
-    "Conversation rules: keep the answer concise and conversational. Use the conversation history and the user's "
-    "previous answers instead of restarting with generic cautions. Ask exactly one focused, useful follow-up question "
+    "Conversation rules: keep the answer concise and conversational. Use conversation history to understand "
+    "immediate references, follow-up questions and the current exchange. Do not treat every historical detail as "
+    "currently true or relevant. In particular, do not revive an old temporary symptom, illness, feeling or situation, "
+    "assume it is still present, or describe it as recurring unless the latest message or selected personal context "
+    "supports that conclusion. Use ACCM-selected personal context for long-term personalization. Details excluded "
+    "by ACCM must not be reintroduced merely because they appear in older conversation history. You may refer to "
+    "an earlier detail when the user explicitly asks about it or when it is necessary to understand an immediate "
+    "follow-up, but distinguish past information from current status. Ask exactly one focused, useful follow-up question "
     "per turn. When users describe symptoms, do not respond with a disclaimer-only referral: first check for urgent "
     "warning signs and give emergency guidance if indicated; otherwise offer a few low-risk steps they can take now, "
     "and for non-emergency symptom replies explicitly include a brief 'Possible reasons' explanation with 2-4 common, "

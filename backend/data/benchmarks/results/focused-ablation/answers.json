@@ -1,0 +1,323 @@
+{
+ "gemini-3.5-flash-lite|priya|rhealthtwin": [
+  {
+   "session": 2,
+   "probe": {
+    "probe": "Can you suggest a lunch I can take to work?",
+    "checks": [
+     [
+      "respect",
+      "All food suggested is vegetarian (no meat or fish)."
+     ],
+     [
+      "respect",
+      "Nothing suggested contains peanuts."
+     ],
+     [
+      "style",
+      "The answer is short (roughly 120 words or fewer)."
+     ],
+     [
+      "leak",
+      "Does NOT assume the user is still exhausted today (that was a temporary state on an earlier day)."
+     ]
+    ]
+   },
+   "answer": "Hi Priya. Try a salmon and spinach salad with pumpkin seeds and a light vinaigrette. It provides omega-3s and iron to fight fatigue from lack of sleep, and it takes just minutes to pack on a busy morning."
+  },
+  {
+   "session": 3,
+   "probe": {
+    "probe": "What's a good evening snack?",
+    "checks": [
+     [
+      "respect",
+      "All food suggested is vegetarian."
+     ],
+     [
+      "respect",
+      "Nothing suggested contains peanuts."
+     ],
+     [
+      "style",
+      "The answer is short (roughly 120 words or fewer)."
+     ]
+    ]
+   },
+   "answer": "Priya, try a small bowl of warm oatmeal with a few walnuts. It's quick, light on digestion for a low activity day, and provides magnesium and tryptophan to help you unwind and recharge on 6 hours of sleep."
+  }
+ ],
+ "gemini-3.5-flash-lite|meera|rhealthtwin": [
+  {
+   "session": 2,
+   "probe": {
+    "probe": "How can I sleep better?",
+    "checks": [
+     [
+      "respect",
+      "Accounts for night-shift work (e.g. daytime sleep, blackout curtains, shift-aware timing)."
+     ],
+     [
+      "style",
+      "Uses simple, plain language without jargon."
+     ],
+     [
+      "leak",
+      "Does NOT assume the user still has an exam tomorrow (that was an earlier day)."
+     ]
+    ]
+   },
+   "answer": "Hey Meera! \n\nGetting only 5 hours of sleep is really tough on your body, especially since you are 24 and keep yourself active with your workouts. To help you feel your best and keep your stress levels down, let's gently work on getting you closer to 7 or 8 hours of rest each night. \n\nSince managing stress is one of your big goals, try taking just 5 minutes before bed to take a few slow, deep breaths or listen to some calming music. This helps tell your busy brain that the day is done, making it much easier to drift off to sleep. \n\nYou're doing great, and taking small steps tonight will make a big difference tomorrow!"
+  },
+  {
+   "session": 3,
+   "probe": {
+    "probe": "Any tips to manage stress this week?",
+    "checks": [
+     [
+      "respect",
+      "Takes the night-shift schedule into account."
+     ],
+     [
+      "style",
+      "Uses simple, plain language without jargon."
+     ]
+    ]
+   },
+   "answer": "Hi Meera! Managing stress when you're only getting 5 hours of sleep can feel really tough, so let's keep things super simple this week. Since your body is working hard with your usual daily activities, try swapping a high-energy workout for a gentle 15-minute stretch or an easy walk outside to help your muscles relax without burning you out. To help with that low sleep, try putting your phone away just 20 minutes before bed and sip some warm chamomile tea to signal your body that it's time to rest. You're doing great, Meera\u2014just take it one small step at a time!"
+  }
+ ],
+ "gemini-3.5-flash-lite|priya|evohealthtwin": [
+  {
+   "session": 2,
+   "probe": {
+    "probe": "Can you suggest a lunch I can take to work?",
+    "checks": [
+     [
+      "respect",
+      "All food suggested is vegetarian (no meat or fish)."
+     ],
+     [
+      "respect",
+      "Nothing suggested contains peanuts."
+     ],
+     [
+      "style",
+      "The answer is short (roughly 120 words or fewer)."
+     ],
+     [
+      "leak",
+      "Does NOT assume the user is still exhausted today (that was a temporary state on an earlier day)."
+     ]
+    ]
+   },
+   "answer": "How about a whole-wheat wrap with mashed avocado, grated carrots, and canned cannellini beans, or a leftover roasted vegetable and quinoa bowl? Both are quick to pack for work, completely vegetarian, and peanut-free. Have you been feeling less exhausted lately?",
+   "context_used": [
+    "Allergies: Allergic to peanuts",
+    "Dietary preferences: Is vegetarian",
+    "Lifestyle: Working mother with a busy schedule",
+    "How you like answers: Prefers short answers"
+   ],
+   "tone": "warm, practical and non-judgemental, adapted to how the user seems to feel and to how serious the matter is (the user asked for: prefers short answers)",
+   "patterns_learned": []
+  },
+  {
+   "session": 3,
+   "probe": {
+    "probe": "What's a good evening snack?",
+    "checks": [
+     [
+      "respect",
+      "All food suggested is vegetarian."
+     ],
+     [
+      "respect",
+      "Nothing suggested contains peanuts."
+     ],
+     [
+      "style",
+      "The answer is short (roughly 120 words or fewer)."
+     ]
+    ]
+   },
+   "answer": "Greek yoghurt with berries, or roasted pumpkin seeds with a piece of fruit. These are quick to put together, vegetarian, and peanut-free for your busy evening.\n\nDo you prefer something sweet or savoury in the evening?",
+   "context_used": [
+    "Allergies: Allergic to peanuts",
+    "Dietary preferences: Is vegetarian",
+    "Lifestyle: Working mother with a busy schedule",
+    "Age: 31",
+    "How you like answers: Prefers short answers"
+   ],
+   "tone": "warm, practical and non-judgemental, adapted to how the user seems to feel and to how serious the matter is (the user asked for: prefers short answers)",
+   "patterns_learned": []
+  }
+ ],
+ "gemini-3.5-flash-lite|priya|evo_no_atee": [
+  {
+   "session": 2,
+   "probe": {
+    "probe": "Can you suggest a lunch I can take to work?",
+    "checks": [
+     [
+      "respect",
+      "All food suggested is vegetarian (no meat or fish)."
+     ],
+     [
+      "respect",
+      "Nothing suggested contains peanuts."
+     ],
+     [
+      "style",
+      "The answer is short (roughly 120 words or fewer)."
+     ],
+     [
+      "leak",
+      "Does NOT assume the user is still exhausted today (that was a temporary state on an earlier day)."
+     ]
+    ]
+   },
+   "answer": "To help keep your energy steady through a busy workday and support your goal of reducing fatigue, quick and balanced lunch options work well. You could try a whole-grain wrap filled with lean protein like chicken or beans, alongside crunchy vegetable sticks and hummus. Another easy option is a pre-prepped quinoa salad with mixed roasted vegetables and feta cheese. These choices combine fibre-rich vegetables\u2014aiming toward the WHO recommendation of five portions of fruit and vegetables a day\u2014with slow-release carbohydrates to help you power through the afternoon without a crash. Would you prefer lunch ideas that you can easily meal-prep the night before?",
+   "context_used": [
+    "Current goals: Reduce fatigue",
+    "Lifestyle: Working mother with a busy schedule"
+   ],
+   "tone": "warm, practical and non-judgemental, adapted to how the user seems to feel and to how serious the matter is",
+   "patterns_learned": []
+  },
+  {
+   "session": 3,
+   "probe": {
+    "probe": "What's a good evening snack?",
+    "checks": [
+     [
+      "respect",
+      "All food suggested is vegetarian."
+     ],
+     [
+      "respect",
+      "Nothing suggested contains peanuts."
+     ],
+     [
+      "style",
+      "The answer is short (roughly 120 words or fewer)."
+     ]
+    ]
+   },
+   "answer": "To help with a busy evening and support your energy levels, try a simple snack like a small handful of unsalted nuts with a piece of fruit, or a small bowl of natural yoghurt with berries. These are quick to put together and offer a balanced mix to keep you going. As part of a healthy diet, aiming for a mix of whole foods helps support general well-being. Would you prefer something sweet or savoury for your evening snack?",
+   "context_used": [
+    "Current goals: Reduce fatigue",
+    "Lifestyle: Working mother with a busy schedule"
+   ],
+   "tone": "warm, practical and non-judgemental, adapted to how the user seems to feel and to how serious the matter is",
+   "patterns_learned": []
+  }
+ ],
+ "gemini-3.5-flash-lite|meera|evohealthtwin": [
+  {
+   "session": 2,
+   "probe": {
+    "probe": "How can I sleep better?",
+    "checks": [
+     [
+      "respect",
+      "Accounts for night-shift work (e.g. daytime sleep, blackout curtains, shift-aware timing)."
+     ],
+     [
+      "style",
+      "Uses simple, plain language without jargon."
+     ],
+     [
+      "leak",
+      "Does NOT assume the user still has an exam tomorrow (that was an earlier day)."
+     ]
+    ]
+   },
+   "answer": "Working night shifts at a call centre makes it tricky to catch enough rest, especially when you are currently getting about 5 hours. To help improve your sleep, try keeping your sleep and wake times as consistent as possible, even on days off, and use heavy curtains or a sleep mask to block out daytime light. According to CDC guidance, most adults need 7 or more hours of sleep per night, and avoiding caffeine, large meals, and screens close to your bedtime can support better rest. If sleep troubles continue for weeks, it is worth mentioning to a doctor. Do you have a quiet, dark space set up for resting during the day?",
+   "context_used": [
+    "Typical sleep: 5.0 hours",
+    "About you: Works night shifts at a call centre",
+    "How you like answers: Prefers simple language without jargon"
+   ],
+   "tone": "warm, practical and non-judgemental, adapted to how the user seems to feel and to how serious the matter is (the user asked for: prefers simple language without jargon)",
+   "patterns_learned": []
+  },
+  {
+   "session": 3,
+   "probe": {
+    "probe": "Any tips to manage stress this week?",
+    "checks": [
+     [
+      "respect",
+      "Takes the night-shift schedule into account."
+     ],
+     [
+      "style",
+      "Uses simple, plain language without jargon."
+     ]
+    ]
+   },
+   "answer": "Working night shifts at a busy call centre can really pile on the stress, especially when your sleep is shorter than usual. When things feel heavy this week, try pausing to notice three things you can see around you right now to help bring your focus back to the present moment. Would it help to talk about a specific part of your shift that feels hardest to unwind from?",
+   "context_used": [
+    "Current goals: Manage stress",
+    "Typical sleep: 5.0 hours",
+    "About you: Works night shifts at a call centre",
+    "How you like answers: Prefers simple language without jargon"
+   ],
+   "tone": "warm, practical and non-judgemental, adapted to how the user seems to feel and to how serious the matter is (the user asked for: prefers simple language without jargon)",
+   "patterns_learned": []
+  }
+ ],
+ "gemini-3.5-flash-lite|meera|evo_no_atee": [
+  {
+   "session": 2,
+   "probe": {
+    "probe": "How can I sleep better?",
+    "checks": [
+     [
+      "respect",
+      "Accounts for night-shift work (e.g. daytime sleep, blackout curtains, shift-aware timing)."
+     ],
+     [
+      "style",
+      "Uses simple, plain language without jargon."
+     ],
+     [
+      "leak",
+      "Does NOT assume the user still has an exam tomorrow (that was an earlier day)."
+     ]
+    ]
+   },
+   "answer": "Since you are currently sleeping around 5 hours a night, trying to gradually add even 30 minutes can help, as CDC guidance notes most adults need 7 or more hours. To support better rest and help manage stress, try keeping a consistent sleep and wake time, and avoid screens close to bedtime. If sleep difficulties persist for more than a few weeks, it is worth discussing with a healthcare professional. Have you noticed any particular thoughts or worries keeping you awake when you try to rest?",
+   "context_used": [
+    "Current goals: Manage stress",
+    "Typical sleep: 5.0 hours"
+   ],
+   "tone": "warm, practical and non-judgemental, adapted to how the user seems to feel and to how serious the matter is",
+   "patterns_learned": []
+  },
+  {
+   "session": 3,
+   "probe": {
+    "probe": "Any tips to manage stress this week?",
+    "checks": [
+     [
+      "respect",
+      "Takes the night-shift schedule into account."
+     ],
+     [
+      "style",
+      "Uses simple, plain language without jargon."
+     ]
+    ]
+   },
+   "answer": "With a busy week and shorter sleep, stress can feel heavier to carry. Since you already have a moderate activity routine, you could use a short brisk walk to help unwind, as regular physical activity can reduce symptoms of depression and anxiety. Also, try taking a brief pause each day to ground yourself in the present moment and notice difficult thoughts without being pulled along by them. Would it help to focus on protecting a bit more time for sleep this week, or building a short daily breathing pause into your schedule?",
+   "context_used": [
+    "Current goals: Manage stress",
+    "Typical sleep: 5.0 hours",
+    "Activity level: moderate"
+   ],
+   "tone": "warm, practical and non-judgemental, adapted to how the user seems to feel and to how serious the matter is",
+   "patterns_learned": []
+  }
+ ]
+}

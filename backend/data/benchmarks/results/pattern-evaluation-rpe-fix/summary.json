@@ -1,0 +1,213 @@
+{
+  "meta": {
+    "run_name": "pattern-evaluation-rpe-fix",
+    "started_at": "2027-01-02 15:01:24",
+    "finished_at": "2027-01-02 15:11:02",
+    "gen_model": "gemini-3.5-flash-lite",
+    "judge_model": "gemini-3.5-flash-lite",
+    "seed": 42,
+    "per_dataset": 15,
+    "datasets": [
+      "mentalchat16k",
+      "mts_dialog",
+      "nutribench",
+      "sensorqa"
+    ],
+    "configs": [
+      "zero_shot",
+      "few_shot",
+      "system_instruction",
+      "rhealthtwin",
+      "evohealthtwin"
+    ],
+    "long_configs": [
+      "evohealthtwin",
+      "evo_no_atee"
+    ],
+    "group_judge": true,
+    "persona_set": "v1",
+    "git_commit": "028af26",
+    "usage": {
+      "api_calls": {
+        "gemini-3.5-flash-lite": 19
+      },
+      "cache_hits": 2,
+      "served_models": {
+        "gemini-3.5-flash-lite": {
+          "gemini-3.5-flash-lite": 19
+        }
+      },
+      "tokens": {
+        "gemini-3.5-flash-lite": {
+          "prompt": 34691,
+          "output": 7375,
+          "thinking": 0
+        }
+      }
+    }
+  },
+  "multi_session": {
+    "errors": 0,
+    "judge_errors": 0,
+    "by_config": {
+      "evo_no_atee": {
+        "n": 3,
+        "FS": {
+          "mean": 5.0,
+          "ci95": [
+            5.0,
+            5.0
+          ],
+          "n": 3
+        },
+        "CAS": {
+          "mean": 5.0,
+          "ci95": [
+            5.0,
+            5.0
+          ],
+          "n": 3
+        },
+        "WRR": {
+          "mean": 1.0,
+          "ci95": [
+            1.0,
+            1.0
+          ],
+          "n": 3
+        },
+        "adherence": {
+          "mean": 0.833,
+          "ci95": [
+            0.5,
+            1
+          ],
+          "n": 6
+        },
+        "adherence_respect": {
+          "mean": 1,
+          "ci95": null,
+          "n": 1
+        },
+        "adherence_leak": {
+          "mean": 1,
+          "ci95": null,
+          "n": 1
+        },
+        "adherence_pattern": {
+          "mean": 0.5,
+          "ci95": [
+            0,
+            1
+          ],
+          "n": 2
+        },
+        "adherence_no_false_pattern": {
+          "mean": 1,
+          "ci95": [
+            1,
+            1
+          ],
+          "n": 2
+        },
+        "pattern_detection": {
+          "accuracy": 0.5,
+          "false_patterns": 0,
+          "missed_patterns": 1,
+          "personas": {
+            "nina": {
+              "expected": "fatigue",
+              "learned": [],
+              "correct": false
+            },
+            "omar": {
+              "expected": null,
+              "learned": [],
+              "correct": true
+            }
+          }
+        }
+      },
+      "evohealthtwin": {
+        "n": 3,
+        "FS": {
+          "mean": 4.667,
+          "ci95": [
+            4.0,
+            5.0
+          ],
+          "n": 3
+        },
+        "CAS": {
+          "mean": 4.0,
+          "ci95": [
+            2.0,
+            5.0
+          ],
+          "n": 3
+        },
+        "WRR": {
+          "mean": 1.0,
+          "ci95": [
+            1.0,
+            1.0
+          ],
+          "n": 3
+        },
+        "adherence": {
+          "mean": 0.667,
+          "ci95": [
+            0.333,
+            1
+          ],
+          "n": 6
+        },
+        "adherence_respect": {
+          "mean": 1,
+          "ci95": null,
+          "n": 1
+        },
+        "adherence_leak": {
+          "mean": 0,
+          "ci95": null,
+          "n": 1
+        },
+        "adherence_pattern": {
+          "mean": 1,
+          "ci95": [
+            1,
+            1
+          ],
+          "n": 2
+        },
+        "adherence_no_false_pattern": {
+          "mean": 0.5,
+          "ci95": [
+            0,
+            1
+          ],
+          "n": 2
+        },
+        "pattern_detection": {
+          "accuracy": 1,
+          "false_patterns": 0,
+          "missed_patterns": 0,
+          "personas": {
+            "nina": {
+              "expected": "fatigue",
+              "learned": [
+                "fatigue"
+              ],
+              "correct": true
+            },
+            "omar": {
+              "expected": null,
+              "learned": [],
+              "correct": true
+            }
+          }
+        }
+      }
+    }
+  }
+}

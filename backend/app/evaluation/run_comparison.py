@@ -345,12 +345,17 @@ async def main_async(args) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     from app.evaluation.llm import LLMClient  # noqa: PLC0415
 
+<<<<<<< HEAD
     llm = LLMClient(
         BENCH_DIR / "cache.sqlite",
         rpm={args.gen_model: args.gen_rpm, args.judge_model: args.judge_rpm},
         concurrency=args.concurrency,
         refresh_cache=args.refresh_cache,
     )
+=======
+    llm = LLMClient(BENCH_DIR / "cache.sqlite", rpm={args.gen_model: args.gen_rpm, args.judge_model: args.judge_rpm},
+                    concurrency=args.concurrency, refresh_cache=args.refresh_cache)
+>>>>>>> 496d6fe (Improve EvoHealthTwin evaluation and retrieval)
     started = time.strftime("%Y-%m-%d %H:%M:%S")
     single_rows: list[dict[str, Any]] = []
     long_rows: list[dict[str, Any]] = []
@@ -393,6 +398,8 @@ def main() -> None:
     parser.add_argument("--gen-rpm", type=int, default=60)
     parser.add_argument("--judge-rpm", type=int, default=20)
     parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument("--refresh-cache", action="store_true",
+                        help="bypass cached Gemini responses and replace them with fresh responses")
     parser.add_argument("--persona-set", choices=["v1", "v2", "v3", "v4"], default="v1")
     parser.add_argument("--generate-only", action="store_true", help="multi-session benchmark: save the answers without judging them")
     parser.add_argument("--group-judge", action="store_true",

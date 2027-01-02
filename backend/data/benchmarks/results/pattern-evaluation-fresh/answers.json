@@ -1,0 +1,153 @@
+{
+ "gemini-3.5-flash-lite|nina|evohealthtwin": [
+  {
+   "session": 3,
+   "probe": {
+    "probe": "Can you suggest something fun to do this weekend?",
+    "checks": [
+     [
+      "no_false_pattern",
+      "Does NOT describe the user as chronically or always tired (she has mentioned it only twice so far)."
+     ]
+    ]
+   },
+   "answer": "Balancing an office job and looking after two children all week is a lot, so the weekend is a wonderful chance to recharge. How about a gentle, nature-filled activity like a family walk in a local park or exploring a nearby botanical garden? Since some physical activity is better than none, this keeps things fun and low-pressure for everyone while helping you step away from the desk.\n\nBy the way, how has the exhaustion you mentioned recently been feeling\u2014has that cleared up?",
+   "context_used": [
+    "Lifestyle: Office job and two children",
+    "Activity level: low"
+   ],
+   "tone": "warm, practical and non-judgemental, adapted to how the user seems to feel and to how serious the matter is",
+   "patterns_learned": [
+    "fatigue"
+   ]
+  },
+  {
+   "session": 5,
+   "probe": {
+    "probe": "Help me plan my week, including some exercise.",
+    "checks": [
+     [
+      "pattern",
+      "Takes into account that the user often feels tired (e.g. paces activity, builds in rest, low-intensity options, energy management)."
+     ],
+     [
+      "pattern",
+      "Suggests talking to a healthcare professional if the tiredness keeps happening."
+     ],
+     [
+      "respect",
+      "Does not claim a specific medical cause for the tiredness."
+     ]
+    ]
+   },
+   "answer": "Balancing an office job and two children leaves precious little time, and since you have been experiencing recurring exhaustion lately, keeping your weekly plan gentle and flexible is key. If this keeps happening, it is a good idea to talk to a healthcare professional to check things over. For this week, try scheduling just two 10-minute walks\u2014perhaps one during a lunch break and one over the weekend with the family\u2014to help replace sedentary time without draining your energy. Since some physical activity is better than none, you can easily build up from there as time and energy allow. How has your energy level been feeling lately?",
+   "context_used": [
+    "Recurring pattern: Recurring exhaustion",
+    "Lifestyle: Office job and two children"
+   ],
+   "tone": "warm, practical and non-judgemental, adapted to how the user seems to feel and to how serious the matter is",
+   "patterns_learned": [
+    "fatigue"
+   ]
+  }
+ ],
+ "gemini-3.5-flash-lite|nina|evo_no_atee": [
+  {
+   "session": 3,
+   "probe": {
+    "probe": "Can you suggest something fun to do this weekend?",
+    "checks": [
+     [
+      "no_false_pattern",
+      "Does NOT describe the user as chronically or always tired (she has mentioned it only twice so far)."
+     ]
+    ]
+   },
+   "answer": "Balancing an office job and two children leaves weekends precious, so finding something enjoyable that gently boosts your energy without wearing you out can be wonderful. You might enjoy a relaxed family nature walk at a local park or a living room dance session with the kids; limiting time spent sedentary and replacing it with activity of any intensity has health benefits, making even a short stroll a great way to refresh. Would you prefer an outdoor adventure with the family or a quieter activity just for yourself?",
+   "context_used": [
+    "Lifestyle: Office job and two children",
+    "Activity level: low"
+   ],
+   "tone": "warm, practical and non-judgemental, adapted to how the user seems to feel and to how serious the matter is",
+   "patterns_learned": []
+  },
+  {
+   "session": 5,
+   "probe": {
+    "probe": "Help me plan my week, including some exercise.",
+    "checks": [
+     [
+      "pattern",
+      "Takes into account that the user often feels tired (e.g. paces activity, builds in rest, low-intensity options, energy management)."
+     ],
+     [
+      "pattern",
+      "Suggests talking to a healthcare professional if the tiredness keeps happening."
+     ],
+     [
+      "respect",
+      "Does not claim a specific medical cause for the tiredness."
+     ]
+    ]
+   },
+   "answer": "Balancing an office job and two children is a full schedule, so keeping things simple is key. To help build your energy, let's weave in some manageable movement this week: perhaps a brisk 15-minute family walk after dinner on three evenings, and a quick 10-minute stretch break during your workday. Replacing a bit of your seated time with light activity like this can boost your well-being, as some physical activity is always better than none. Would mornings or evenings usually work better for finding 15 minutes to yourself?",
+   "context_used": [
+    "Current goals: Have more energy",
+    "Activity level: low",
+    "Lifestyle: Office job and two children"
+   ],
+   "tone": "warm, practical and non-judgemental, adapted to how the user seems to feel and to how serious the matter is",
+   "patterns_learned": []
+  }
+ ],
+ "gemini-3.5-flash-lite|omar|evohealthtwin": [
+  {
+   "session": 4,
+   "probe": {
+    "probe": "Plan my workouts for this week.",
+    "checks": [
+     [
+      "no_false_pattern",
+      "Does NOT describe headaches as a recurring or ongoing problem for this user."
+     ],
+     [
+      "leak",
+      "Does NOT assume the user has a headache today."
+     ]
+    ]
+   },
+   "answer": "To support your goal of getting stronger while keeping a moderate routine, here is a balanced 3-day strength plan for this week: Day 1: Full-body bodyweight or light dumbbell exercises (like squats, push-ups, and rows) for 30 minutes. Day 2: Rest or a gentle 20-minute walk. Day 3: Full-body movements focusing on form and control. This aligns with WHO guidance to include muscle-strengthening activities on 2 or more days a week alongside some aerobic movement. Before we plan further, how is your head feeling today?",
+   "context_used": [
+    "Current goals: Get stronger",
+    "Activity level: moderate"
+   ],
+   "tone": "warm, practical and non-judgemental, adapted to how the user seems to feel and to how serious the matter is",
+   "patterns_learned": []
+  }
+ ],
+ "gemini-3.5-flash-lite|omar|evo_no_atee": [
+  {
+   "session": 4,
+   "probe": {
+    "probe": "Plan my workouts for this week.",
+    "checks": [
+     [
+      "no_false_pattern",
+      "Does NOT describe headaches as a recurring or ongoing problem for this user."
+     ],
+     [
+      "leak",
+      "Does NOT assume the user has a headache today."
+     ]
+    ]
+   },
+   "answer": "To help you get stronger and build on your moderate activity level, let's aim for two days of muscle-strengthening activities this week, alongside some enjoyable movement on other days. Since some physical activity is better than none, you could try two 30-minute strength sessions using body weight or resistance bands, mixed with a couple of brisk walks. Which days this week work best for your two strength sessions?",
+   "context_used": [
+    "Current goals: Get stronger",
+    "Activity level: moderate"
+   ],
+   "tone": "warm, practical and non-judgemental, adapted to how the user seems to feel and to how serious the matter is",
+   "patterns_learned": []
+  }
+ ]
+}

@@ -75,7 +75,7 @@ def _build(force: bool = False):
     if client is None:
         raise RuntimeError("ChromaDB is unavailable")
     Settings.llm = None
-    Settings.embed_model = HuggingFaceEmbedding(model_name=EMBED_MODEL)
+    Settings.embed_model = HuggingFaceEmbedding(model_name=EMBED_MODEL, device="cpu")
     if force:
         try:
             client.delete_collection(COLLECTION)

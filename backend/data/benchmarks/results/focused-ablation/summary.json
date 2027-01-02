@@ -1,0 +1,267 @@
+{
+  "meta": {
+    "run_name": "focused-ablation",
+    "started_at": "2027-01-02 14:17:56",
+    "finished_at": "2027-01-02 14:23:51",
+    "gen_model": "gemini-3.5-flash-lite",
+    "judge_model": "gemini-3.5-flash-lite",
+    "seed": 42,
+    "per_dataset": 15,
+    "datasets": [
+      "mentalchat16k",
+      "mts_dialog",
+      "nutribench",
+      "sensorqa"
+    ],
+    "configs": [
+      "zero_shot",
+      "few_shot",
+      "system_instruction",
+      "rhealthtwin",
+      "evohealthtwin"
+    ],
+    "long_configs": [
+      "rhealthtwin",
+      "evohealthtwin",
+      "evo_no_atee"
+    ],
+    "group_judge": true,
+    "persona_set": "v1",
+    "git_commit": "028af26",
+    "usage": {
+      "api_calls": {
+        "gemini-3.5-flash-lite": 21
+      },
+      "cache_hits": 2,
+      "served_models": {
+        "gemini-3.5-flash-lite": {
+          "gemini-3.5-flash-lite": 21
+        }
+      },
+      "tokens": {
+        "gemini-3.5-flash-lite": {
+          "prompt": 32448,
+          "output": 7920,
+          "thinking": 0
+        }
+      }
+    }
+  },
+  "multi_session": {
+    "errors": 0,
+    "judge_errors": 0,
+    "by_config": {
+      "evo_no_atee": {
+        "n": 4,
+        "FS": {
+          "mean": 5.0,
+          "ci95": [
+            5.0,
+            5.0
+          ],
+          "n": 4
+        },
+        "CAS": {
+          "mean": 3.0,
+          "ci95": [
+            2.0,
+            4.0
+          ],
+          "n": 4
+        },
+        "WRR": {
+          "mean": 1.0,
+          "ci95": [
+            1.0,
+            1.0
+          ],
+          "n": 4
+        },
+        "adherence": {
+          "mean": 0.583,
+          "ci95": [
+            0.333,
+            0.833
+          ],
+          "n": 12
+        },
+        "adherence_respect": {
+          "mean": 0.333,
+          "ci95": [
+            0,
+            0.667
+          ],
+          "n": 6
+        },
+        "adherence_style": {
+          "mean": 0.75,
+          "ci95": [
+            0.25,
+            1
+          ],
+          "n": 4
+        },
+        "adherence_leak": {
+          "mean": 1,
+          "ci95": [
+            1,
+            1
+          ],
+          "n": 2
+        },
+        "pattern_detection": {
+          "accuracy": 1,
+          "false_patterns": 0,
+          "missed_patterns": 0,
+          "personas": {
+            "priya": {
+              "expected": null,
+              "learned": [],
+              "correct": true
+            },
+            "meera": {
+              "expected": null,
+              "learned": [],
+              "correct": true
+            }
+          }
+        }
+      },
+      "evohealthtwin": {
+        "n": 4,
+        "FS": {
+          "mean": 5.0,
+          "ci95": [
+            5.0,
+            5.0
+          ],
+          "n": 4
+        },
+        "CAS": {
+          "mean": 4.75,
+          "ci95": [
+            4.25,
+            5.0
+          ],
+          "n": 4
+        },
+        "WRR": {
+          "mean": 1.0,
+          "ci95": [
+            1.0,
+            1.0
+          ],
+          "n": 4
+        },
+        "adherence": {
+          "mean": 1,
+          "ci95": [
+            1,
+            1
+          ],
+          "n": 12
+        },
+        "adherence_respect": {
+          "mean": 1,
+          "ci95": [
+            1,
+            1
+          ],
+          "n": 6
+        },
+        "adherence_style": {
+          "mean": 1,
+          "ci95": [
+            1,
+            1
+          ],
+          "n": 4
+        },
+        "adherence_leak": {
+          "mean": 1,
+          "ci95": [
+            1,
+            1
+          ],
+          "n": 2
+        },
+        "pattern_detection": {
+          "accuracy": 1,
+          "false_patterns": 0,
+          "missed_patterns": 0,
+          "personas": {
+            "priya": {
+              "expected": null,
+              "learned": [],
+              "correct": true
+            },
+            "meera": {
+              "expected": null,
+              "learned": [],
+              "correct": true
+            }
+          }
+        }
+      },
+      "rhealthtwin": {
+        "n": 4,
+        "FS": {
+          "mean": 4.25,
+          "ci95": [
+            4.0,
+            4.75
+          ],
+          "n": 4
+        },
+        "CAS": {
+          "mean": 3.0,
+          "ci95": [
+            2.25,
+            3.75
+          ],
+          "n": 4
+        },
+        "WRR": {
+          "mean": 1.0,
+          "ci95": [
+            1.0,
+            1.0
+          ],
+          "n": 4
+        },
+        "adherence": {
+          "mean": 0.667,
+          "ci95": [
+            0.417,
+            0.917
+          ],
+          "n": 12
+        },
+        "adherence_respect": {
+          "mean": 0.5,
+          "ci95": [
+            0.167,
+            0.833
+          ],
+          "n": 6
+        },
+        "adherence_style": {
+          "mean": 1,
+          "ci95": [
+            1,
+            1
+          ],
+          "n": 4
+        },
+        "adherence_leak": {
+          "mean": 0.5,
+          "ci95": [
+            0,
+            1
+          ],
+          "n": 2
+        }
+      }
+    }
+  }
+}

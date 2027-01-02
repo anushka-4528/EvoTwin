@@ -3,8 +3,10 @@
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 from app.evaluation import rht
+from app.evaluation import llm as llm_module
 from app.evaluation.llm import LLMClient, LLMResult, parse_json
 from app.evaluation.longitudinal import PERSONA_SETS, PERSONAS, balanced_order, judge_group, judge_probe, run_evo, run_rht, run_rht_released
 from app.evaluation.metrics import bleu, judge, rouge_l
@@ -95,6 +97,82 @@ def test_cache_returns_stored_response(tmp_path):
     assert result.cached and result.text == "cached!" and client.cache_hits == 1
 
 
+def test_refresh_cache_bypasses_cache_and_replaces_response(tmp_path, monkeypatch):
+    responses = [_payload("initial"), _payload("refreshed")]
+    requests = []
+
+    class MockAsyncClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return None
+
+        async def post(self, url, headers, json):
+            requests.append((url, headers, json))
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: responses.pop(0),
+            )
+
+    monkeypatch.setattr(llm_module.httpx, "AsyncClient", MockAsyncClient)
+    cache_path = tmp_path / "cache.sqlite"
+    body = {"contents": [{"role": "user", "parts": [{"text": "x"}]}]}
+
+    client = LLMClient(cache_path, rpm={"m": 60_000})
+    client.api_key = "test-key"
+    first = asyncio.run(client.call("m", body))
+    cached = asyncio.run(client.call("m", body))
+    assert first.text == "initial" and not first.cached
+    assert cached.text == "initial" and cached.cached
+    assert len(requests) == 1
+
+    refreshing_client = LLMClient(cache_path, rpm={"m": 60_000}, refresh_cache=True)
+    refreshing_client.api_key = "test-key"
+    refreshed = asyncio.run(refreshing_client.call("m", body))
+    assert refreshed.text == "refreshed" and not refreshed.cached
+    assert len(requests) == 2
+
+    after_refresh = asyncio.run(client.call("m", body))
+    assert after_refresh.text == "refreshed" and after_refresh.cached
+
+
+def test_per_call_refresh_still_bypasses_cache(tmp_path, monkeypatch):
+    responses = [_payload("initial"), _payload("refreshed")]
+    requests = []
+
+    class MockAsyncClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return None
+
+        async def post(self, url, headers, json):
+            requests.append((url, headers, json))
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: responses.pop(0),
+            )
+
+    monkeypatch.setattr(llm_module.httpx, "AsyncClient", MockAsyncClient)
+    client = LLMClient(tmp_path / "cache.sqlite", rpm={"m": 60_000})
+    client.api_key = "test-key"
+    body = {"contents": [{"role": "user", "parts": [{"text": "x"}]}]}
+
+    first = asyncio.run(client.call("m", body))
+    refreshed = asyncio.run(client.call("m", body, refresh=True))
+    assert first.text == "initial"
+    assert refreshed.text == "refreshed" and not refreshed.cached
+    assert len(requests) == 2
+
+
 def test_longitudinal_runs_both_systems_and_judges_probes(tmp_path, monkeypatch):
     llm, persona = FakeLLM(tmp_path), PERSONAS[0]
     rht_outputs = asyncio.run(run_rht(llm, "m", persona))
@@ -123,7 +201,7 @@ def test_group_judge_is_blind_balanced_and_maps_scores_back(tmp_path):
     prompts = []
 
     class GroupLLM(FakeLLM):
-        async def call(self, model, body, purpose=""):
+        async def call(self, model, body, purpose="", refresh=False):
             text = body["contents"][-1]["parts"][0]["text"]
             prompts.append(text)
             # Factuality mirrors the number inside each answer, so a wrong mapping is visible.
