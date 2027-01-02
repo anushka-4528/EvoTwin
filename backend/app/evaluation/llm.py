@@ -69,7 +69,7 @@ class _RateLimiter:
 
 class LLMClient:
     def __init__(self, cache_path: Path, rpm: Optional[dict[str, int]] = None, concurrency: int = 4,
-                 max_retries: int = 8, timeout: float = 600.0):
+                 max_retries: int = 8, timeout: float = 600.0, refresh_cache: bool = False):
         self.cache_path = cache_path
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(cache_path, check_same_thread=False)
@@ -85,6 +85,7 @@ class LLMClient:
         self._loop_lock = threading.Lock()
         self.max_retries = max_retries
         self.timeout = timeout
+        self.refresh_cache = refresh_cache
         self.usage: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         self.calls = defaultdict(int)
         self.cache_hits = 0
@@ -124,6 +125,7 @@ class LLMClient:
     async def call(self, model: str, body: dict[str, Any], purpose: str = "", refresh: bool = False) -> LLMResult:
         """Send a raw generateContent body (cached; ``refresh`` replaces a cached reply that turned out to be malformed)."""
         key = self._key(model, body)
+        refresh = refresh or self.refresh_cache
         with self._db_lock:
             row = self._db.execute("SELECT payload, usage FROM calls WHERE key = ?", (key,)).fetchone()
         if row and not refresh:
@@ -177,7 +179,8 @@ class LLMClient:
     async def generate(self, model: str, user: str, system: Optional[str] = None,
                        history: Optional[list[dict[str, str]]] = None, json_mode: bool = False,
                        temperature: Optional[float] = None, max_output_tokens: int = 4096,
-                       extra_parts: Optional[list[dict[str, Any]]] = None, purpose: str = "") -> LLMResult:
+                       extra_parts: Optional[list[dict[str, Any]]] = None, purpose: str = "",
+                       refresh: bool = False) -> LLMResult:
         body: dict[str, Any] = {"contents": [
             *[{"role": "model" if turn["role"] == "assistant" else "user", "parts": [{"text": turn["content"]}]}
               for turn in (history or []) if turn.get("content")],
@@ -191,7 +194,7 @@ class LLMClient:
         if temperature is not None:
             config["temperature"] = temperature
         body["generationConfig"] = config
-        return await self.call(model, body, purpose)
+        return await self.call(model, body, purpose, refresh=refresh)
 
     def report(self) -> dict[str, Any]:
         return {"api_calls": dict(self.calls), "cache_hits": self.cache_hits,
