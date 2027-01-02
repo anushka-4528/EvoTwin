@@ -243,3 +243,59 @@ def test_history_alternates_and_ends_with_the_last_answer(tmp_path):
     contents = [body for purpose, body in llm.requests if purpose.endswith("_answer")][-1]["contents"]
     assert [turn["role"] for turn in contents] == ["user", "model"] * 3 + ["user"]
     assert [turn["parts"][0]["text"] for turn in contents[0:6:2]] == ["ONE", "TWO", "THREE"] and "FOUR" in contents[-1]["parts"][0]["text"]
+
+
+
+def test_refresh_cache_forces_api_call_and_replaces_cached_response(tmp_path, monkeypatch):
+    client = LLMClient(tmp_path / "cache.sqlite", refresh_cache=True)
+    client.api_key = "test-key"
+    body = {"contents": [{"role": "user", "parts": [{"text": "x"}]}]}
+    key = client._key("m", body)
+    client._db.execute(
+        "INSERT INTO calls VALUES (?, ?, ?, ?, ?, ?)",
+        (key, "m", "", json.dumps(_payload("old cached response")), "{}", 0),
+    )
+    client._db.commit()
+
+    requests = []
+
+    async def fake_post(model, request_body):
+        requests.append((model, request_body))
+        return _payload("fresh response")
+
+    monkeypatch.setattr(client, "_post", fake_post)
+    result = asyncio.run(client.call("m", body))
+
+    assert not result.cached
+    assert result.text == "fresh response"
+    assert len(requests) == 1
+    stored = client._db.execute(
+        "SELECT payload FROM calls WHERE key = ?", (key,)
+    ).fetchone()
+    assert stored is not None
+    assert "fresh response" in stored[0]
+
+
+def test_generate_per_call_refresh_is_forwarded(tmp_path, monkeypatch):
+    client = LLMClient(tmp_path / "cache.sqlite")
+    client.api_key = "test-key"
+    body = {"contents": [{"role": "user", "parts": [{"text": "x"}]}]}
+    key = client._key("m", body)
+    client._db.execute(
+        "INSERT INTO calls VALUES (?, ?, ?, ?, ?, ?)",
+        (key, "m", "", json.dumps(_payload("old cached response")), "{}", 0),
+    )
+    client._db.commit()
+
+    requests = []
+
+    async def fake_post(model, request_body):
+        requests.append((model, request_body))
+        return _payload("fresh per-call response")
+
+    monkeypatch.setattr(client, "_post", fake_post)
+    result = asyncio.run(client.generate("m", "x", refresh=True))
+
+    assert not result.cached
+    assert result.text == "fresh per-call response"
+    assert len(requests) == 1
