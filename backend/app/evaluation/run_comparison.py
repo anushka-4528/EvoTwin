@@ -147,7 +147,7 @@ async def run_longitudinal(args, llm, results_path: Path) -> list[dict[str, Any]
     for persona in personas:
         for config in configs:
             key = f"{args.gen_model}|{persona['id']}|{config}"
-            if key in saved:
+            if key in saved and not args.refresh_cache:
                 continue
             try:
                 if config == "rhealthtwin":
@@ -345,8 +345,12 @@ async def main_async(args) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     from app.evaluation.llm import LLMClient  # noqa: PLC0415
 
-    llm = LLMClient(BENCH_DIR / "cache.sqlite", rpm={args.gen_model: args.gen_rpm, args.judge_model: args.judge_rpm},
-                    concurrency=args.concurrency)
+    llm = LLMClient(
+        BENCH_DIR / "cache.sqlite",
+        rpm={args.gen_model: args.gen_rpm, args.judge_model: args.judge_rpm},
+        concurrency=args.concurrency,
+        refresh_cache=args.refresh_cache,
+    )
     started = time.strftime("%Y-%m-%d %H:%M:%S")
     single_rows: list[dict[str, Any]] = []
     long_rows: list[dict[str, Any]] = []
@@ -366,7 +370,8 @@ async def main_async(args) -> None:
         commit = ""
     meta = {"run_name": args.run_name, "started_at": started, "finished_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "gen_model": args.gen_model, "judge_model": args.judge_model, "seed": args.seed, "per_dataset": args.per_dataset,
-            "datasets": args.datasets, "configs": args.configs, "long_configs": args.long_configs, "group_judge": args.group_judge, "persona_set": args.persona_set, "git_commit": commit,
+            "datasets": args.datasets, "configs": args.configs, "long_configs": args.long_configs, "group_judge": args.group_judge, "persona_set": args.persona_set,
+            "refresh_cache": args.refresh_cache, "git_commit": commit,
             "usage": llm.report()}
     summary = summarise(single_rows, long_rows)
     (run_dir / "summary.json").write_text(json.dumps({"meta": meta, **summary}, indent=2, default=str), encoding="utf-8")
@@ -396,6 +401,11 @@ def main() -> None:
     parser.add_argument("--no-bertscore", action="store_true")
     parser.add_argument("--run-name", default=time.strftime("run-%Y%m%d-%H%M%S"))
     parser.add_argument("--dry-run", action="store_true", help="print the planned number of API calls and exit")
+    parser.add_argument(
+        "--refresh-cache",
+        action="store_true",
+        help="force fresh Gemini API calls and replace matching cached responses",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     for noisy in ("httpx", "chromadb", "sentence_transformers", "llama_index"):
